@@ -27,6 +27,7 @@ mod middleware;
 mod models;
 mod rate_limit;
 mod ddos_protection;
+pub mod key_management;
 
 use config::Config;
 use ddos_protection::{DdosProtectionState, init_ddos_protection};
