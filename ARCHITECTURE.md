@@ -19,6 +19,38 @@ deployed independently.
 Boundaries follow existing module layout (`src/api`, `src/config`, `src/api/metrics`)
 so extraction is incremental rather than a rewrite.
 
+## API Gateway
+
+The `api-gateway` is the single edge entry point for external clients. It owns
+request routing and cross-cutting edge concerns, and forwards requests to the
+appropriate backend service.
+
+### Request Routing
+
+- **Route table:** the gateway maps incoming path prefixes to backend services
+  by service name, e.g. `/v1/metrics/*` → `metrics`, `/v1/*` → `core-api`.
+  Routes are matched by longest prefix first so more specific routes win.
+- **Resolution:** the target service name is resolved to a live instance via
+  service discovery (see **Service Discovery**); the gateway does not hardcode
+  instance addresses.
+- **Forwarding:** the matched prefix is preserved when forwarding to the
+  backend's versioned base path (`/v1/...`). Method, query string, and body are
+  passed through unchanged.
+- **Header propagation:** the gateway forwards `X-Request-Id` (generating one if
+  absent) and `Authorization` to the backend, and returns the backend's status
+  code and body to the client.
+- **Fallback:** during migration, routes not yet mapped to an extracted service
+  fall back to the monolith (see **Migration Path**).
+- **Errors:** unknown routes return `404`; unavailable backends return `502`,
+  using the standard error shape `{ "error": { "code", "message" } }`.
+
+### Edge Concerns
+
+- **Auth:** validates `Authorization` before forwarding; identity is passed to
+  backends via the same header.
+- **Rate limiting:** applied per client at the edge before routing.
+- **Metrics:** request counts and latencies are recorded per route and backend.
+
 ## Inter-Service Communication
 
 - **Synchronous:** HTTP/JSON over the internal network for request/response calls.
