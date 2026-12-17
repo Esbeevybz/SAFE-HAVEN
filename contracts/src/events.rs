@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address, Env, Symbol};
+use soroban_sdk::{contracttype, Address, Env, Symbol, Vec};
 
 /// Fee categories supported by the advanced fee collection system.
 #[contracttype]
@@ -173,6 +173,48 @@ pub struct FeeTierTransitioned {
     pub timestamp: u32,
 }
 
+/// Kind of operation executed inside a batch.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum BatchOperationKind {
+    Deposit = 0,
+    Withdraw = 1,
+    Claim = 2,
+}
+
+/// A single operation to be executed as part of a batch.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchOperation {
+    pub kind: BatchOperationKind,
+    pub user: Address,
+    pub amount: i128,
+}
+
+/// Emitted when a batch of operations is executed atomically.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchExecuted {
+    pub batch_id: u64,
+    pub executor: Address,
+    pub operation_count: u32,
+    pub total_amount: i128,
+    pub timestamp: u32,
+}
+
+/// Emitted for each individual operation within a batch.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchOperationExecuted {
+    pub batch_id: u64,
+    pub index: u32,
+    pub kind: BatchOperationKind,
+    pub user: Address,
+    pub amount: i128,
+    pub timestamp: u32,
+}
+
 /// Emit a fee configuration update event.
 pub fn emit_fee_config_updated(env: &Env, event: FeeConfigUpdated) {
     env.events().publish((Symbol::new(env, "fee_cfg"), event.category), event);
@@ -211,4 +253,45 @@ pub fn emit_fee_audit_recorded(env: &Env, event: FeeAuditRecorded) {
 /// Emit a fee tier transition event.
 pub fn emit_fee_tier_transitioned(env: &Env, event: FeeTierTransitioned) {
     env.events().publish((Symbol::new(env, "fee_trans"), event.user.clone()), event);
+}
+
+/// Emit a batch executed event.
+pub fn emit_batch_executed(env: &Env, event: BatchExecuted) {
+    env.events().publish((Symbol::new(env, "batch_exec"), event.batch_id), event);
+}
+
+/// Emit an individual batch operation event.
+pub fn emit_batch_operation_executed(env: &Env, event: BatchOperationExecuted) {
+    env.events().publish((Symbol::new(env, "batch_op"), event.batch_id), event);
+}
+
+/// Emit events for every operation in a batch, then the aggregate batch event.
+pub fn emit_batch_events(env: &Env, batch_id: u64, executor: Address, operations: &Vec<BatchOperation>, timestamp: u32) {
+    let mut total_amount: i128 = 0;
+    let mut index: u32 = 0;
+    for op in operations.iter() {
+        total_amount += op.amount;
+        emit_batch_operation_executed(
+            env,
+            BatchOperationExecuted {
+                batch_id,
+                index,
+                kind: op.kind,
+                user: op.user.clone(),
+                amount: op.amount,
+                timestamp,
+            },
+        );
+        index += 1;
+    }
+    emit_batch_executed(
+        env,
+        BatchExecuted {
+            batch_id,
+            executor,
+            operation_count: index,
+            total_amount,
+            timestamp,
+        },
+    );
 }

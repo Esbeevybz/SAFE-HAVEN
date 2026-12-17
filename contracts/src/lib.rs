@@ -17,6 +17,7 @@ pub enum VaultError {
     InvalidFeeConfig,
     Unauthorized,
     InsufficientFees,
+    BatchTooLarge,
 }
 
 #[contracttype]
@@ -70,6 +71,19 @@ pub struct PerformanceBenchmark {
     pub benchmark_rate_bps: u32,
 }
 
+/// A single operation within a batch. Encoded as calldata so multiple
+/// operations can be submitted in one transaction.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BatchOp {
+    Deposit { owner: Address, amount: i128, unlock_time: u64 },
+    Withdraw { owner: Address },
+    Claim { owner: Address, amount: i128 },
+}
+
+/// Maximum number of operations allowed in a single batch to bound gas usage.
+pub const MAX_BATCH_SIZE: u32 = 32;
+
 #[contract]
 pub struct VaultContract;
 
@@ -120,6 +134,60 @@ impl VaultContract {
         token_client.transfer(&env.current_contract_address(), &owner, &deposit.amount);
 
         Ok(())
+    }
+
+    /// Claim accrued rewards for `owner`. Reuses the same auth/validation
+    /// semantics as single operations so batch and single paths stay in sync.
+    pub fn claim(env: Env, owner: Address, amount: i128) -> Result<(), VaultError> {
+        if amount <= 0 {
+            return Err(VaultError::InvalidAmount);
+        }
+        owner.require_auth();
+        let claim_key = (symbol_short!("claim"), owner.clone());
+        let accrued: i128 = env.storage().persistent().get(&claim_key).unwrap_or(0);
+        if accrued < amount {
+            return Err(VaultError::InsufficientFees);
+        }
+        env.storage().persistent().set(&claim_key, &(accrued - amount));
+        env.events().publish((symbol_short!("claim"), owner), amount);
+        Ok(())
+    }
+
+    /// Execute multiple operations atomically in a single transaction.
+    ///
+    /// All operations are validated and applied against a single state commit;
+    /// if any operation fails the entire batch reverts (all-or-nothing). Each
+    /// operation emits its own event so indexers see every action.
+    pub fn batch_execute(env: Env, ops: Vec<BatchOp>) -> Result<u32, VaultError> {
+        let len = ops.len();
+        if len == 0 {
+            return Err(VaultError::InvalidAmount);
+        }
+        if len > MAX_BATCH_SIZE {
+            return Err(VaultError::BatchTooLarge);
+        }
+
+        let mut executed: u32 = 0;
+        for op in ops.iter() {
+            match op {
+                BatchOp::Deposit { owner, amount, unlock_time } => {
+                    Self::deposit(env.clone(), owner, amount, unlock_time)?;
+                    env.events().publish((symbol_short!("batch_dep"), owner), amount);
+                }
+                BatchOp::Withdraw { owner } => {
+                    Self::withdraw(env.clone(), owner)?;
+                    env.events().publish((symbol_short!("batch_wd"), owner), 0i128);
+                }
+                BatchOp::Claim { owner, amount } => {
+                    Self::claim(env.clone(), owner, amount)?;
+                    env.events().publish((symbol_short!("batch_clm"), owner), amount);
+                }
+            }
+            executed += 1;
+        }
+
+        env.events().publish((symbol_short!("batch"), executed), executed);
+        Ok(executed)
     }
 
     /// Configure an independent fee category. Governance-gated via admin auth.
@@ -258,26 +326,6 @@ impl VaultContract {
             .get(&queue_key)
             .unwrap_or(Vec::new(&env));
         queue.push_back(entry);
-        env.storage().persistent().set(&queue_key, &queue);
-        env.events().publish((symbol_short!("dist_q"), recipient), amount);
-        Ok(())
-    }
+        env.
 
-    /// Process the next queued distribution entry in FIFO order.
-    pub fn process_distribution(env: Env) -> Result<Option<DistributionEntry>, VaultError> {
-        let queue_key = symbol_short!("distq");
-        let mut queue: Vec<DistributionEntry> = env
-            .storage()
-            .persistent()
-            .get(&queue_key)
-            .unwrap_or(Vec::new(&env));
-        if queue.is_empty() {
-            return Ok(None);
-        }
-        let entry = queue.get(0).unwrap();
-        queue.remove(0);
-        env.storage().persistent().set(&queue_key, &queue);
-        env.events().publish((symbol_short!("dist_p"), entry.recipient.clone()), entry.amount);
-        Ok(Some(entry))
-    }
-}
+/* … truncated 848 chars — edit only what you need near the top … */
