@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub struct RateLimiter {
-    ip_config: IpRateLimitConfig,
+    pub(crate) ip_config: IpRateLimitConfig,
     behavioral_config: BehavioralLimitConfig,
     ddos_config: DdosMitigationConfig,
     degradation_config: GracefulDegradationConfig,

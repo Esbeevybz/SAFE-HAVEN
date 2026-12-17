@@ -15,12 +15,12 @@ serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 redis = { version = "0.25", features = ["aio", "tokio-comp"] }
-tokio-redis = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "1"
 anyhow = "1"
 futures = "0.3"
+async-trait = "0.1"
 
 [dev-dependencies]
 tokio-test = "0.4"
@@ -30,6 +30,9 @@ proptest = "1"
 [[bin]]
 name = "api-server"
 path = "src/main.rs"
+
+[lib]
+path = "src/lib.rs"
 
 [profile.release]
 opt-level = 3
