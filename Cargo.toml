@@ -39,3 +39,14 @@ incremental = true
 homepage = "https://github.com/kenedybok3/SAFE-HAVEN"
 repository = "https://github.com/kenedybok3/SAFE-HAVEN"
 license = "MIT"
+
+[workspace.metadata.multi-tenancy]
+# Issue #1170: Multi-tenancy architecture configuration.
+# Tenant identity is carried as a `tenant_id` JWT claim and propagated
+# through service calls; data isolation uses a shared schema with a
+# mandatory `tenant_id` column enforced at the database layer.
+tenant_claim = "tenant_id"
+isolation_model = "shared-schema"
+quota_enforcement = ["api", "db"]
+audit_log_segregation = true
+billing_entity_per_tenant = true
