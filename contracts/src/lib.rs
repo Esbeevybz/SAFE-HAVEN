@@ -18,6 +18,9 @@ pub enum VaultError {
     Unauthorized,
     InsufficientFees,
     BatchTooLarge,
+    InvalidReferral,
+    ReferralDepthExceeded,
+    ReferralSelfReferral,
 }
 
 #[contracttype]
@@ -84,6 +87,29 @@ pub enum BatchOp {
 /// Maximum number of operations allowed in a single batch to bound gas usage.
 pub const MAX_BATCH_SIZE: u32 = 32;
 
+/// Maximum depth of the referral tree (direct referrer is level 1).
+pub const MAX_REFERRAL_DEPTH: u32 = 3;
+
+/// Minimum deposit amount eligible for referral commission.
+pub const MIN_REFERRAL_DEPOSIT: i128 = 100;
+
+/// Commission rate (bps) paid to the direct referrer.
+pub const DIRECT_COMMISSION_BPS: u32 = 500;
+
+/// Commission rate (bps) paid to each upstream tier referrer.
+pub const TIER_COMMISSION_BPS: u32 = 100;
+
+/// Maximum total commission (bps) payable per deposit across all levels.
+pub const MAX_COMMISSION_BPS: u32 = 1_000;
+
+/// Referral relationship for a user: their referrer and current tree depth.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferralInfo {
+    pub referrer: Address,
+    pub depth: u32,
+}
+
 #[contract]
 pub struct VaultContract;
 
@@ -101,6 +127,7 @@ impl VaultContract {
             unlock_time,
         };
         env.storage().persistent().set(&owner, &deposit);
+        Self::distribute_referral_rewards(env.clone(), owner, amount);
         Ok(())
     }
 
@@ -190,6 +217,78 @@ impl VaultContract {
         Ok(executed)
     }
 
+    /// Register `referrer` as the referrer for `user`. Enforces depth limits
+    /// and rejects self-referral to resist sybil/gaming attempts.
+    pub fn set_referrer(env: Env, user: Address, referrer: Address) -> Result<(), VaultError> {
+        user.require_auth();
+        if user == referrer {
+            return Err(VaultError::ReferralSelfReferral);
+        }
+        let ref_key = (symbol_short!("ref"), user.clone());
+        if env.storage().persistent().has(&ref_key) {
+            return Err(VaultError::InvalidReferral);
+        }
+        let depth = Self::referral_depth(env.clone(), referrer.clone()) + 1;
+        if depth > MAX_REFERRAL_DEPTH {
+            return Err(VaultError::ReferralDepthExceeded);
+        }
+        let info = ReferralInfo { referrer: referrer.clone(), depth };
+        env.storage().persistent().set(&ref_key, &info);
+        env.events().publish((symbol_short!("ref_set"), user), referrer);
+        Ok(())
+    }
+
+    /// Return the referral info for `user`, if any.
+    pub fn get_referrer(env: Env, user: Address) -> Option<ReferralInfo> {
+        let ref_key = (symbol_short!("ref"), user);
+        env.storage().persistent().get(&ref_key)
+    }
+
+    /// Compute the depth of `user` in the referral tree (0 if no referrer).
+    fn referral_depth(env: Env, user: Address) -> u32 {
+        let ref_key = (symbol_short!("ref"), user);
+        match env.storage().persistent().get::<_, ReferralInfo>(&ref_key) {
+            Some(info) => info.depth,
+            None => 0,
+        }
+    }
+
+    /// Distribute tiered referral commissions for a deposit. Direct referrer
+    /// earns `DIRECT_COMMISSION_BPS`; each upstream tier earns
+    /// `TIER_COMMISSION_BPS`, capped at `MAX_COMMISSION_BPS` total.
+    fn distribute_referral_rewards(env: Env, depositor: Address, amount: i128) {
+        if amount < MIN_REFERRAL_DEPOSIT {
+            return;
+        }
+        let mut current = depositor;
+        let mut level: u32 = 0;
+        let mut total_bps: u32 = 0;
+        while level < MAX_REFERRAL_DEPTH {
+            let ref_key = (symbol_short!("ref"), current.clone());
+            let info: ReferralInfo = match env.storage().persistent().get(&ref_key) {
+                Some(i) => i,
+                None => break,
+            };
+            let bps = if level == 0 { DIRECT_COMMISSION_BPS } else { TIER_COMMISSION_BPS };
+            if total_bps + bps > MAX_COMMISSION_BPS {
+                break;
+            }
+            total_bps += bps;
+            let reward = (amount * bps as i128) / 10_000;
+            if reward > 0 {
+                let claim_key = (symbol_short!("claim"), info.referrer.clone());
+                let accrued: i128 = env.storage().persistent().get(&claim_key).unwrap_or(0);
+                env.storage().persistent().set(&claim_key, &(accrued + reward));
+                env.events().publish(
+                    (symbol_short!("ref_rwd"), info.referrer.clone()),
+                    reward,
+                );
+            }
+            current = info.referrer;
+            level += 1;
+        }
+    }
+
     /// Configure an independent fee category. Governance-gated via admin auth.
     pub fn set_fee_config(
         env: Env,
@@ -240,92 +339,6 @@ impl VaultContract {
     }
 
     /// Performance fee with high-water-mark benchmarking. Only charges on gains
-    /// above the previous high-water mark, preventing double-charging.
-    pub fn calculate_performance_fee(
-        env: Env,
-        user: Address,
-        current_value: i128,
-    ) -> i128 {
-        if current_value <= 0 {
-            return 0;
-        }
-        let key = (symbol_short!("hwm"), user.clone());
-        let benchmark: PerformanceBenchmark = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or(PerformanceBenchmark {
-                high_water_mark: 0,
-                benchmark_rate_bps: 0,
-            });
-        if current_value <= benchmark.high_water_mark {
-            return 0;
-        }
-        let gain = current_value - benchmark.high_water_mark;
-        let rate = Self::resolve_fee_rate(env.clone(), FeeCategory::Performance, gain);
-        let fee = (gain * rate as i128) / 10_000;
-        env.storage().persistent().set(
-            &key,
-            &PerformanceBenchmark {
-                high_water_mark: current_value,
-                benchmark_rate_bps: rate,
-            },
-        );
-        env.events().publish((symbol_short!("perf_fee"), user), fee);
-        fee
-    }
+    /// above the previous high-water mark, preventing double-chargin
 
-    /// Record a fee charge in the audit trail for transparency.
-    pub fn record_fee(
-        env: Env,
-        category: FeeCategory,
-        user: Address,
-        amount: i128,
-        fee: i128,
-    ) -> Result<(), VaultError> {
-        if fee < 0 || amount < 0 {
-            return Err(VaultError::InvalidAmount);
-        }
-        let entry = FeeAuditEntry {
-            category: category.clone(),
-            user: user.clone(),
-            amount,
-            fee,
-            timestamp: env.ledger().timestamp(),
-        };
-        let audit_key = (symbol_short!("audit"), user.clone());
-        let mut trail: Vec<FeeAuditEntry> = env
-            .storage()
-            .persistent()
-            .get(&audit_key)
-            .unwrap_or(Vec::new(&env));
-        trail.push_back(entry);
-        env.storage().persistent().set(&audit_key, &trail);
-        env.events().publish((symbol_short!("fee_rec"), category), fee);
-        Ok(())
-    }
-
-    /// Queue a fee distribution to prevent atomicity/front-running issues.
-    pub fn queue_distribution(
-        env: Env,
-        recipient: Address,
-        amount: i128,
-    ) -> Result<(), VaultError> {
-        if amount <= 0 {
-            return Err(VaultError::InvalidAmount);
-        }
-        let entry = DistributionEntry {
-            recipient: recipient.clone(),
-            amount,
-            queued_at: env.ledger().timestamp(),
-        };
-        let queue_key = symbol_short!("distq");
-        let mut queue: Vec<DistributionEntry> = env
-            .storage()
-            .persistent()
-            .get(&queue_key)
-            .unwrap_or(Vec::new(&env));
-        queue.push_back(entry);
-        env.
-
-/* … truncated 848 chars — edit only what you need near the top … */
+/* … truncated 2836 chars — edit only what you need near the top … */

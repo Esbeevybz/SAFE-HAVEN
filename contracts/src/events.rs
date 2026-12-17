@@ -215,6 +215,76 @@ pub struct BatchOperationExecuted {
     pub timestamp: u32,
 }
 
+/// Referral tier configuration defining commission rates per level.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferralTier {
+    pub tier_id: u32,
+    /// Minimum referred deposit volume required to reach this tier.
+    pub min_volume: i128,
+    /// Direct (level-1) commission rate in basis points.
+    pub direct_rate_bps: u32,
+    /// Multi-level (level-2+) commission rate in basis points.
+    pub indirect_rate_bps: u32,
+    /// Maximum commission payable per referral in this tier (anti-gaming cap).
+    pub max_commission: i128,
+}
+
+/// Referral relationship record linking a referee to their referrer.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferralRelationship {
+    pub referee: Address,
+    pub referrer: Address,
+    /// Depth of the referrer in the referral tree (1 = direct).
+    pub depth: u32,
+    pub timestamp: u32,
+}
+
+/// Emitted when a referral relationship is registered.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferralRegistered {
+    pub referee: Address,
+    pub referrer: Address,
+    pub depth: u32,
+    pub timestamp: u32,
+}
+
+/// Emitted when a deposit is attributed to a referrer.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferralAttributed {
+    pub referee: Address,
+    pub referrer: Address,
+    pub deposit_amount: i128,
+    pub timestamp: u32,
+}
+
+/// Emitted when a referral commission is distributed to a referrer.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferralCommissionPaid {
+    pub referrer: Address,
+    pub referee: Address,
+    pub level: u32,
+    pub amount: i128,
+    pub tier_id: u32,
+    pub timestamp: u32,
+}
+
+/// Emitted when a referral tier configuration is updated.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferralTierUpdated {
+    pub tier_id: u32,
+    pub min_volume: i128,
+    pub direct_rate_bps: u32,
+    pub indirect_rate_bps: u32,
+    pub max_commission: i128,
+    pub timestamp: u32,
+}
+
 /// Emit a fee configuration update event.
 pub fn emit_fee_config_updated(env: &Env, event: FeeConfigUpdated) {
     env.events().publish((Symbol::new(env, "fee_cfg"), event.category), event);
@@ -263,6 +333,26 @@ pub fn emit_batch_executed(env: &Env, event: BatchExecuted) {
 /// Emit an individual batch operation event.
 pub fn emit_batch_operation_executed(env: &Env, event: BatchOperationExecuted) {
     env.events().publish((Symbol::new(env, "batch_op"), event.batch_id), event);
+}
+
+/// Emit a referral registration event.
+pub fn emit_referral_registered(env: &Env, event: ReferralRegistered) {
+    env.events().publish((Symbol::new(env, "ref_reg"), event.referee.clone()), event);
+}
+
+/// Emit a referral attribution event for a deposit.
+pub fn emit_referral_attributed(env: &Env, event: ReferralAttributed) {
+    env.events().publish((Symbol::new(env, "ref_attr"), event.referee.clone()), event);
+}
+
+/// Emit a referral commission payment event.
+pub fn emit_referral_commission_paid(env: &Env, event: ReferralCommissionPaid) {
+    env.events().publish((Symbol::new(env, "ref_comm"), event.referrer.clone()), event);
+}
+
+/// Emit a referral tier update event.
+pub fn emit_referral_tier_updated(env: &Env, event: ReferralTierUpdated) {
+    env.events().publish((Symbol::new(env, "ref_tier"), event.tier_id), event);
 }
 
 /// Emit events for every operation in a batch, then the aggregate batch event.
