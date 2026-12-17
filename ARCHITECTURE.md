@@ -96,6 +96,81 @@ supported.
 - Every step start, completion, failure, compensation, and state transition is
   logged with the saga id and step index for traceability.
 
+## Data Consistency Patterns (Eventual Consistency)
+
+Services replicate data asynchronously, so reads may observe stale state. The
+following patterns make consistency semantics explicit and bounded (issue #1169).
+
+### Consistency Contracts
+
+Every API declares its consistency contract in its OpenAPI/API documentation:
+
+| Contract | Meaning | Typical use |
+| --- | --- | --- |
+| `strong` | Read reflects all prior writes (single owner, no replication lag) | Auth, config |
+| `read-your-writes` | A client always observes its own prior writes | User profile, resource CRUD |
+| `monotonic-reads` | A client never observes older data than it already saw | Feeds, listings |
+| `eventual` | Reads converge within the SLA window | Metrics, aggregates |
+
+Contracts are declared per endpoint and enforced by the owning service.
+
+### Read-Your-Write Consistency
+
+- Write responses return a **version vector** (or monotonic version token) for
+the written entity in a response header (`X-Consistency-Version`).
+- Clients echo the token on subsequent reads (`X-Consistency-Version`); the
+  service either serves a replica that has caught up to that version or routes
+  the read to the primary/leader until it has.
+- Session affinity is not required: the token carries the causality information.
+
+### Causality Tracking and Ordering
+
+- **Version vectors** track causality per entity across services: each service
+  increments its own counter on write, producing `{ service: counter }` maps.
+- **Vector clocks** order concurrent updates: if vector A dominates B, A is
+  newer; otherwise the writes are concurrent and require conflict resolution.
+- **CRDTs** are used where merge semantics are naturally commutative
+  (counters, sets, last-write-wins registers) to avoid coordination.
+
+### Conflict Resolution
+
+- **Last-write-wins (LWW):** default for simple scalar fields, ordered by
+  hybrid logical clock timestamp with service id as deterministic tie-breaker.
+- **Application-specific resolution:** for domains where LWW loses data
+  (e.g. carts, permissions), services define merge functions or surface
+  conflicts to the client for explicit resolution.
+- Concurrent writes detected via version vectors are logged with both versions
+  for auditability.
+
+### Stale Data Detection and Handling
+
+- Reads compare the replica's version vector against the requested version;
+  if the replica is behind, the service retries against a fresher replica or
+  the primary, bounded by the SLA timeout.
+- Responses that may be stale include `X-Data-Stale: true` and the observed
+  version so clients can decide whether to retry.
+- When staleness cannot be resolved within the SLA, the API returns `503` with
+  error code `CONSISTENCY_SLA_EXCEEDED` rather than silently serving stale data
+  for `strong`/`read-your-writes` contracts.
+
+### Eventual Consistency SLA
+
+- Each `eventual` contract declares a propagation target: **P99 propagation
+  time ≤ 5s** within a region (configurable per service).
+- Replication lag is measured and exported as a metric; alerts fire when P99
+  exceeds the target.
+- SLA breaches are tracked per service and reported in the consistency
+  dashboard.
+
+### User Communication
+
+- Clients receiving `X-Data-Stale: true` may show a "data may be out of date"
+  indicator and offer refresh.
+- `CONSISTENCY_SLA_EXCEEDED` errors include a `retry_after` hint so clients can
+  retry after propagation completes.
+- Write responses include the version token so clients can immediately read
+  their own writes without waiting for full propagation.
+
 ## Shared Library
 
 Common functionality (config loading, error types, tracing/metrics helpers,
@@ -125,3 +200,4 @@ duplicated logic while keeping services independently deployable.
 - Service discovery: see **Service Discovery**.
 - First service extracted: `metrics` (step 1 of the migration path).
 - Distributed transactions: see **Distributed Transactions (Saga Pattern)**.
+- Data consistency patterns: see **Data Consistency Patterns (Eventual Consistency)**.
