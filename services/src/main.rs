@@ -21,12 +21,12 @@ use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 use tracing_subscriber;
 
-mod config;
-mod handlers;
-mod middleware;
-mod models;
-mod rate_limit;
-mod ddos_protection;
+use safe_haven_backend::config;
+use safe_haven_backend::handlers;
+use safe_haven_backend::middleware as app_middleware;
+use safe_haven_backend::models;
+use safe_haven_backend::rate_limit;
+use safe_haven_backend::ddos_protection::{self, DdosProtectionState};
 
 use config::Config;
 use ddos_protection::{DdosProtectionState, init_ddos_protection};
@@ -42,7 +42,7 @@ async fn main() {
         )
         .init();
 
-    let config = Config::from_env();
+    let config = config::Config::from_env();
     tracing::info!("Starting SAFE-HAVEN API server with DDoS protection");
 
     // Initialize rate limiter
@@ -54,7 +54,7 @@ async fn main() {
     ));
 
     // Initialize DDoS protection
-    let ddos_state = init_ddos_protection(
+    let ddos_state = ddos_protection::init_ddos_protection(
         config.rate_limit.ip_config.clone(),
         config.rate_limit.behavioral_config.clone(),
         config.rate_limit.ddos_config.clone(),
@@ -71,7 +71,7 @@ async fn main() {
         .layer(CorsLayer::permissive())
         .layer(middleware::from_fn_with_state(
             ddos_state.clone(),
-            middleware::ddos_protection,
+            app_middleware::ddos_protection,
         ))
         .with_state(Arc::new(AppState {
             rate_limiter,
