@@ -50,3 +50,19 @@ isolation_model = "shared-schema"
 quota_enforcement = ["api", "db"]
 audit_log_segregation = true
 billing_entity_per_tenant = true
+
+[workspace.metadata.service-registry]
+# Issue #1171: Service registry and discovery with health checks.
+# Services register on startup with a health endpoint and metadata
+# (version, capabilities). DNS SRV records are the primary discovery
+# mechanism, with the registry backend as fallback.
+registry_backend = "consul"
+discovery_primary = "dns-srv"
+discovery_fallback = "registry"
+health_check_formats = ["http", "tcp", "grpc"]
+health_check_interval_secs = 10
+health_check_timeout_secs = 3
+health_check_failure_threshold = 3
+health_check_success_threshold = 2
+auto_deregister_unhealthy = true
+metadata_fields = ["version", "capabilities"]
