@@ -3,6 +3,7 @@ members = [
     "contracts/safe-haven",
     "services/shared",
     "services/discovery",
+    "services/consensus",
 ]
 resolver = "2"
 
