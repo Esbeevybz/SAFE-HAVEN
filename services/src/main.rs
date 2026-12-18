@@ -11,7 +11,7 @@
 use axum::{
     extract::State,
     http::{Request, StatusCode},
-    middleware::{self, Next},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
@@ -69,7 +69,7 @@ async fn main() {
         .route("/api/metrics", get(handlers::metrics))
         .route("/api/alerts", get(handlers::alerts))
         .layer(CorsLayer::permissive())
-        .layer(middleware::from_fn_with_state(
+        .layer(axum::middleware::from_fn_with_state(
             ddos_state.clone(),
             middleware::ddos_protection,
         ))
