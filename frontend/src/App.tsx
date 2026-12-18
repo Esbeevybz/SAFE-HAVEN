@@ -2,12 +2,14 @@ import { useState } from 'react'
 import { WalletProvider, useWallet } from './context/WalletContext'
 import { NetworkProvider } from './context/NetworkContext'
 import { SecurityProvider } from './context/SecurityContext'
+import { OnboardingProvider } from './context/OnboardingContext'
 import { useContractInfo } from './hooks/useContractInfo'
 import { useVersionCheck } from './hooks/useVersionCheck'
 import { Header } from './components/Header'
 import { TabNav } from './components/TabNav'
 import { WalletInfoModal } from './components/WalletInfoModal'
 import { VersionWarningBanner } from './components/VersionWarningBanner'
+import { OnboardingWizard } from './components/OnboardingWizard'
 import { Dashboard } from './pages/Dashboard'
 import { DepositPage } from './pages/DepositPage'
 import { WithdrawPage } from './pages/WithdrawPage'
@@ -162,7 +164,10 @@ export default function App() {
     <SecurityProvider>
       <NetworkProvider>
         <WalletProvider>
-          <AppInner />
+          <OnboardingProvider>
+            <AppInner />
+            <OnboardingWizard />
+          </OnboardingProvider>
         </WalletProvider>
       </NetworkProvider>
     </SecurityProvider>
