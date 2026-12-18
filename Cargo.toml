@@ -1,8 +1,7 @@
 [workspace]
 members = [
     "contracts/safe-haven",
-    "services/shared",
-    "services/discovery",
+    "services",
 ]
 resolver = "2"
 

@@ -1,0 +1,249 @@
+[
+  {
+    "id": "edge-rl-boundary-exact",
+    "description": "Rate limit at exact boundary",
+    "category": "rate_limiting",
+    "parameters": {
+      "requests": 1000,
+      "limit": 1000,
+      "window_ms": 60000
+    },
+    "expected_behavior": "Should allow exactly 1000 requests",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-rl-boundary-over",
+    "description": "Rate limit exceeded by one",
+    "category": "rate_limiting",
+    "parameters": {
+      "requests": 1001,
+      "limit": 1000,
+      "window_ms": 60000
+    },
+    "expected_behavior": "Should reject the 1001st request",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-rl-zero-limit",
+    "description": "Zero rate limit",
+    "category": "rate_limiting",
+    "parameters": {
+      "requests": 1,
+      "limit": 0,
+      "window_ms": 60000
+    },
+    "expected_behavior": "Should reject all requests",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-rl-negative-limit",
+    "description": "Negative rate limit",
+    "category": "rate_limiting",
+    "parameters": {
+      "requests": 1,
+      "limit": -1,
+      "window_ms": 60000
+    },
+    "expected_behavior": "Should handle gracefully with error",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-rl-very-large-limit",
+    "description": "Very large rate limit",
+    "category": "rate_limiting",
+    "parameters": {
+      "requests": 1000000,
+      "limit": 10000000,
+      "window_ms": 60000
+    },
+    "expected_behavior": "Should handle large numbers correctly",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-rl-zero-window",
+    "description": "Zero window duration",
+    "category": "rate_limiting",
+    "parameters": {
+      "requests": 1,
+      "limit": 1000,
+      "window_ms": 0
+    },
+    "expected_behavior": "Should reset immediately or error",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-rl-window-boundary",
+    "description": "Request at window boundary",
+    "category": "rate_limiting",
+    "parameters": {
+      "requests_before": 999,
+      "requests_after": 1,
+      "window_ms": 60000
+    },
+    "expected_behavior": "Window should reset at boundary",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-ddos-threshold-exact",
+    "description": "DDoS threshold exact",
+    "category": "ddos_detection",
+    "parameters": {
+      "requests_per_sec": 100,
+      "threshold": 100,
+      "duration_sec": 1
+    },
+    "expected_behavior": "Should trigger at exact threshold",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-ddos-uniform-traffic",
+    "description": "Uniform traffic pattern",
+    "category": "ddos_detection",
+    "parameters": {
+      "pattern": "uniform",
+      "duration_sec": 60
+    },
+    "expected_behavior": "Legitimate traffic should not trigger alerts",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-ddos-burst-pattern",
+    "description": "Burst traffic pattern",
+    "category": "ddos_detection",
+    "parameters": {
+      "pattern": "burst",
+      "burst_size": 10000,
+      "duration_sec": 5
+    },
+    "expected_behavior": "Should detect burst anomaly",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-ddos-distributed",
+    "description": "Distributed source IPs",
+    "category": "ddos_detection",
+    "parameters": {
+      "pattern": "distributed",
+      "unique_ips": 10000,
+      "requests_per_ip": 1
+    },
+    "expected_behavior": "Should identify distributed attack",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-ddos-whitelist-bypass",
+    "description": "Whitelisted IP bypasses limit",
+    "category": "ddos_detection",
+    "parameters": {
+      "ip": "192.168.1.1",
+      "whitelisted": true,
+      "requests": 100000
+    },
+    "expected_behavior": "Whitelisted IPs should bypass limits",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-ddos-blacklist",
+    "description": "Blacklisted IP rejection",
+    "category": "ddos_detection",
+    "parameters": {
+      "ip": "203.0.113.0",
+      "blacklisted": true,
+      "requests": 1
+    },
+    "expected_behavior": "Blacklisted IPs should be rejected immediately",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-ip-ipv4-localhost",
+    "description": "IPv4 localhost",
+    "category": "ip_handling",
+    "parameters": {
+      "ip": "127.0.0.1"
+    },
+    "expected_behavior": "Should handle localhost correctly",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-ip-ipv4-broadcast",
+    "description": "IPv4 broadcast",
+    "category": "ip_handling",
+    "parameters": {
+      "ip": "255.255.255.255"
+    },
+    "expected_behavior": "Should handle broadcast address",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-ip-ipv4-private",
+    "description": "IPv4 private range",
+    "category": "ip_handling",
+    "parameters": {
+      "ip": "10.0.0.1"
+    },
+    "expected_behavior": "Should handle private IP ranges",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-ip-ipv6-localhost",
+    "description": "IPv6 localhost",
+    "category": "ip_handling",
+    "parameters": {
+      "ip": "::1"
+    },
+    "expected_behavior": "Should handle IPv6 localhost",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-ip-malformed",
+    "description": "Malformed IP address",
+    "category": "ip_handling",
+    "parameters": {
+      "ip": "not.an.ip"
+    },
+    "expected_behavior": "Should reject malformed IP",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-conc-single-request",
+    "description": "Single concurrent request",
+    "category": "concurrency",
+    "parameters": {
+      "concurrent_requests": 1
+    },
+    "expected_behavior": "Should handle single request correctly",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-conc-at-limit",
+    "description": "Concurrency at limit",
+    "category": "concurrency",
+    "parameters": {
+      "concurrent_requests": 1000,
+      "limit": 1000
+    },
+    "expected_behavior": "Should allow concurrent requests up to limit",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-conc-high-volume",
+    "description": "High concurrency stress",
+    "category": "concurrency",
+    "parameters": {
+      "concurrent_requests": 100000
+    },
+    "expected_behavior": "Should handle high concurrency gracefully",
+    "is_edge_case": true
+  },
+  {
+    "id": "edge-conc-rapid-fire",
+    "description": "Rapid fire requests",
+    "category": "concurrency",
+    "parameters": {
+      "requests": 10000,
+      "duration_ms": 1000
+    },
+    "expected_behavior": "Should handle rapid fire requests",
+    "is_edge_case": true
+  }
+]
