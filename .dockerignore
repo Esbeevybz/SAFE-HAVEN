@@ -1,0 +1,10 @@
+.git
+.github
+.vscode
+target
+**/target
+frontend/node_modules
+frontend/dist
+deploy
+docs
+*.md

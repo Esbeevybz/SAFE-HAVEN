@@ -1,10 +1,3 @@
-/// Safe Haven Services Library
-///
-/// This library contains all core service implementations and can be used
-/// for integration testing and documentation.
-
-pub mod config;
-pub mod ddos_protection;
 /// SAFE-HAVEN Backend Library
 ///
 /// Provides core modules for:

@@ -1,0 +1,80 @@
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: safe-haven
+spec:
+  mtls:
+    mode: STRICT
+---
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata:
+  name: safe-haven-gateway
+  namespace: safe-haven
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+    - port:
+        number: 80
+        name: http
+        protocol: HTTP
+      hosts:
+        - api.safe-haven.example.com
+      tls:
+        httpsRedirect: true
+    - port:
+        number: 443
+        name: https
+        protocol: HTTPS
+      hosts:
+        - api.safe-haven.example.com
+      tls:
+        mode: SIMPLE
+        credentialName: safe-haven-api-tls
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: safe-haven
+  namespace: safe-haven
+spec:
+  hosts:
+    - api.safe-haven.example.com
+  gateways:
+    - safe-haven-gateway
+  http:
+    - route:
+        - destination:
+            host: safe-haven.safe-haven.svc.cluster.local
+            subset: blue
+          weight: 100
+      timeout: 15s
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: safe-haven
+  namespace: safe-haven
+spec:
+  host: safe-haven.safe-haven.svc.cluster.local
+  trafficPolicy:
+    tls:
+      mode: ISTIO_MUTUAL
+    connectionPool:
+      http:
+        http1MaxPendingRequests: 100
+        maxRequestsPerConnection: 100
+    outlierDetection:
+      consecutive5xxErrors: 5
+      interval: 10s
+      baseEjectionTime: 30s
+      maxEjectionPercent: 50
+  subsets:
+    - name: blue
+      labels:
+        app.kubernetes.io/slot: blue
+    - name: green
+      labels:
+        app.kubernetes.io/slot: green
