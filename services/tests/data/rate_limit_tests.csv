@@ -1,0 +1,9 @@
+scenario_id,user_tier,requests,limit,window_ms,expected_pass
+csv-rl-01,free,500,1000,60000,true
+csv-rl-02,free,1500,1000,60000,false
+csv-rl-03,authenticated,1500,2000,60000,true
+csv-rl-04,premium,9000,10000,60000,true
+csv-rl-05,free,250,1000,60000,true
+csv-rl-06,free,1000,1000,60000,true
+csv-rl-07,free,1001,1000,60000,false
+csv-rl-08,blocked,1,0,60000,false

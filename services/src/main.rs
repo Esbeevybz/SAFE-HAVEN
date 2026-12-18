@@ -1,7 +1,7 @@
 use axum::{
     extract::State,
     http::{Request, StatusCode},
-    middleware::{self, Next},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
@@ -20,6 +20,17 @@ use safe_haven_backend::{
     synthetic_monitoring::SyntheticMonitoringSystem,
     AppState,
 };
+mod config;
+mod handlers;
+mod middleware;
+mod models;
+mod rate_limit;
+mod ddos_protection;
+pub mod key_management;
+
+use config::Config;
+use ddos_protection::{DdosProtectionState, init_ddos_protection};
+use rate_limit::RateLimiter;
 
 #[tokio::main]
 async fn main() {
@@ -66,7 +77,7 @@ async fn main() {
             safe_haven_backend::synthetic_monitoring_api::monitoring_router(),
         )
         .layer(CorsLayer::permissive())
-        .layer(middleware::from_fn_with_state(
+        .layer(axum::middleware::from_fn_with_state(
             ddos_state.clone(),
             ddos_protection_middleware,
         ))
