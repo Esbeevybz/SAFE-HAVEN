@@ -3,7 +3,7 @@ import { useContractLogs } from '../context/ContractLogsContext'
 import { ContractLogFilters } from '../components/ContractLogFilters'
 import { ContractLogSearch } from '../components/ContractLogSearch'
 import { exportLogsAsJson, exportLogsAsCsv } from '../lib/exportLogs'
-import { shortAddr } from '../lib/format'
+import { explorerTxUrl, shortAddr } from '../lib/format'
 import type { LogFilters, ContractLogEntry } from '../types/logs'
 
 const ITEMS_PER_PAGE = 20
@@ -60,11 +60,11 @@ export function ContractLogsPage() {
       <div className="flex flex-col sm:flex-row sm:items-center gap-4 justify-between">
         <div>
           <h2 className="text-lg font-semibold text-slate-200">
-            Contract Logs
+            Transaction History
             <span className="text-slate-400 text-sm ml-2">({filtered.length} total)</span>
           </h2>
           <p className="text-sm text-slate-400 mt-1">
-            Track all contract operations and transactions
+            Review contract transactions, statuses, and details
           </p>
         </div>
 
@@ -122,7 +122,7 @@ export function ContractLogsPage() {
           </svg>
           <p className="text-slate-400">
             {logs.length === 0
-              ? 'No logs yet. Contract operations will appear here.'
+              ? 'No transactions yet. Contract activity will appear here.'
               : 'No logs match the current filters.'}
           </p>
         </div>
@@ -206,9 +206,15 @@ function LogRow({ log }: { log: ContractLogEntry }) {
         </td>
         <td className="px-4 py-3 text-slate-400">
           {log.txHash ? (
-            <code className="text-xs bg-slate-900 px-2 py-1 rounded">
+            <a
+              href={explorerTxUrl(log.txHash)}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-xs bg-slate-900 px-2 py-1 rounded hover:text-blue-300"
+              onClick={e => e.stopPropagation()}
+            >
               {shortAddr(log.txHash)}
-            </code>
+            </a>
           ) : (
             <span className="text-slate-500">—</span>
           )}

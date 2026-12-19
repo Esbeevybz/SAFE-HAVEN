@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { WalletProvider, useWallet } from './context/WalletContext'
 import { NetworkProvider } from './context/NetworkContext'
 import { SecurityProvider } from './context/SecurityContext'
+import { ContractLogsProvider } from './context/ContractLogsContext'
 import { useContractInfo } from './hooks/useContractInfo'
 import { useVersionCheck } from './hooks/useVersionCheck'
 import { Header } from './components/Header'
@@ -14,7 +15,8 @@ import { WithdrawPage } from './pages/WithdrawPage'
 import { YieldDashboard } from './pages/YieldDashboard'
 import { SettingsPage } from './pages/SettingsPage'
 import { AdminPage } from './pages/AdminPage'
-import { ContractExplorer } from './pages/ContractExplorer'
+import { ContractLogsPage } from './pages/ContractLogsPage'
+import { PausedNotice } from './components/PausedNotice'
 import type { PageTab } from './types'
 
 // Re-export ContractInfo shape so pages can import it from App
@@ -60,7 +62,7 @@ function AppInner() {
               {activeTab === 'yield'     && 'Yield Dashboard'}
               {activeTab === 'settings'  && 'Settings'}
               {activeTab === 'admin'     && 'Admin Panel'}
-              {activeTab === 'logs'      && 'Contract Operations Log'}
+              {activeTab === 'logs'      && 'Transaction History'}
             </h1>
             <p className="text-xs md:text-sm text-slate-400 mt-0.5">
               {activeTab === 'dashboard' && 'View and manage all your time-locked deposits'}
@@ -69,7 +71,7 @@ function AppInner() {
               {activeTab === 'yield'     && 'Track your compound interest earnings'}
               {activeTab === 'settings'  && 'Manage recovery contacts and account protection'}
               {activeTab === 'admin'     && 'Contract administration controls'}
-              {activeTab === 'logs'      && 'Track all contract operations and transactions'}
+              {activeTab === 'logs'      && 'Review your contract transactions and their status'}
             </p>
           </div>
 
@@ -96,6 +98,9 @@ function AppInner() {
         )}
         {activeTab === 'admin' && (
           <AdminPage contractInfo={contractInfo} onContractInfoRefresh={contractInfo.refresh} />
+        )}
+        {activeTab === 'logs' && (
+          <ContractLogsPage />
         )}
       </main>
 
@@ -162,7 +167,9 @@ export default function App() {
     <SecurityProvider>
       <NetworkProvider>
         <WalletProvider>
-          <AppInner />
+          <ContractLogsProvider>
+            <AppInner />
+          </ContractLogsProvider>
         </WalletProvider>
       </NetworkProvider>
     </SecurityProvider>
