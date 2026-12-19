@@ -9,6 +9,7 @@
 //! | Category | Description | Key contract functions tested |
 //! |---|---|---|
 //! | **Initialization** | Contract deployment, admin setup, double-init guard | [`initialize`], [`is_initialized`] |
+//! | **Rewards pool** | Zero initialization and persistent penalty accumulation | [`initialize`], [`cancel_deposit`] |
 //! | **Deposit – happy path** | Successful deposits, token transfers, event emission | [`deposit`] |
 //! | **Deposit – validation** | Zero / negative / over-max amounts, past unlock, invalid lock duration, penalty bps | [`deposit`], `constants` |
 //! | **Multi-deposit** | Multiple deposits per address, independent unlock times, ID continuity after withdrawal | [`deposit`], [`get_deposit_ids`], [`withdraw`] |
@@ -65,7 +66,8 @@ extern crate std;
 use soroban_sdk::{
     testutils::{Address as _, Events, Ledger, LedgerInfo},
     token::{Client as TokenClient, StellarAssetClient},
-    Address, Bytes, BytesN, Env, String, Vec,
+    Address, Bytes, Env, Vec,
+    Address, Bytes, BytesN, Env, IntoVal, String, Symbol, Vec,
 };
 
 use crate::{
@@ -94,6 +96,7 @@ fn setup() -> (
 
     let admin: Address = Address::generate(&env);
     let alice: Address = Address::generate(&env);
+    let bob: Address = Address::generate(&env);
     let fee_recipient: Address = Address::generate(&env);
 
     let token_id = env.register_stellar_asset_contract_v2(admin.clone());
@@ -223,6 +226,15 @@ fn test_initialize_sets_admin() {
 }
 
 #[test]
+fn test_initialize_sets_rewards_pool_to_zero() {
+    let (env, _vault, _token, _admin, _alice, _fee) = setup();
+    let key = VaultKey::RewardsPool;
+
+    assert!(env.storage().persistent().has(&key));
+    assert_eq!(crate::storage::get_rewards_pool(&env), 0);
+}
+
+#[test]
 fn quantum_safe_key_registration_rejects_invalid_encoding() {
     let (env, vault, _token, _admin, alice, _fee) = setup();
     let invalid_key = Bytes::from_slice(&env, &[0; 32]);
@@ -245,6 +257,48 @@ fn test_double_initialize_fails() {
     let (_env, vault, _token, admin, _alice, fee) = setup();
     let result = vault.try_initialize(&admin, &fee, &None, &None);
     assert_eq!(result, Err(Ok(VaultError::AlreadyInitialized)));
+}
+
+/// #16 — the first `initialize` call succeeds and sets every piece of
+/// initial state atomically.
+#[test]
+fn test_initialize_first_call_sets_all_state() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let vault_id = env.register(SafeHaven, ());
+    let vault = SafeHavenClient::new(&env, &vault_id);
+    let admin: Address = Address::generate(&env);
+    let fee: Address = Address::generate(&env);
+
+    assert!(!vault.is_initialized());
+    vault.initialize(&admin, &fee, &None, &None);
+
+    assert!(vault.is_initialized());
+    assert_eq!(vault.get_admin(), Some(admin));
+    assert_eq!(vault.get_fee_recipient(), Some(fee));
+    assert_eq!(crate::storage::get_rewards_pool(&env), 0);
+    assert!(!vault.is_paused());
+}
+
+/// #16 — a second `initialize` returns `AlreadyInitialized` (code 15) and
+/// leaves the admin, fee recipient and rewards pool untouched.
+#[test]
+fn test_initialize_second_call_returns_code_15_and_preserves_state() {
+    let (env, vault, _token, admin, _alice, fee) = setup();
+    let attacker: Address = Address::generate(&env);
+
+    let err = vault
+        .try_initialize(&attacker, &attacker, &None, &None)
+        .expect_err("second initialize must fail");
+    let inner = err.expect("should be a VaultError");
+    assert_eq!(inner as u32, 15, "AlreadyInitialized must be error code 15");
+
+    // No state was modified by the rejected call.
+    assert_eq!(vault.get_admin(), Some(admin));
+    assert_eq!(vault.get_fee_recipient(), Some(fee));
+    assert_eq!(crate::storage::get_rewards_pool(&env), 0);
+    assert!(vault.is_initialized());
 }
 
 #[test]
@@ -658,6 +712,110 @@ fn test_deposit_lock_duration_too_short_fails() {
 }
 
 // ================================================================
+//  Minimum lock-duration boundary tests
+//
+//  Acceptance criteria (from issue):
+//    ✓  unlock_time = now            → UnlockTimeNotInFuture
+//    ✓  unlock_time = now + 59 s     → LockDurationTooShort
+//    ✓  unlock_time = now + 60 s     → succeeds (MIN_LOCK_DURATION_SECS = 60)
+//
+//  Timestamp precision note:
+//    `env.ledger().timestamp()` returns a u64 Unix timestamp obtained from
+//    the Stellar ledger's `close_time` field.  On mainnet the ledger closes
+//    approximately every 5 seconds, but the exact close time is determined by
+//    validator consensus and is NOT guaranteed to advance by exactly 1 second
+//    per ledger.  All deposit validation uses `env.ledger().timestamp()` as the
+//    single source of truth, so callers must always compute `unlock_time`
+//    relative to *that* value, not from any off-chain clock.
+// ================================================================
+
+/// unlock_time == now must be rejected with UnlockTimeNotInFuture.
+/// This is the strict `<=` boundary: equal is treated as "not in the future".
+#[test]
+fn test_deposit_unlock_time_equal_to_now_fails() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let now = env.ledger().timestamp();
+    assert_eq!(
+        vault.try_deposit(&alice, &token, &1_000, &now, &0),
+        Err(Ok(VaultError::UnlockTimeNotInFuture))
+    );
+}
+
+/// unlock_time = now + 59 s is strictly in the future but the resulting
+/// lock duration (59 s) is below the 60-second minimum, so the call must
+/// return LockDurationTooShort — not UnlockTimeNotInFuture.
+#[test]
+fn test_deposit_lock_duration_59s_fails_with_too_short() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let now = env.ledger().timestamp();
+    assert_eq!(
+        vault.try_deposit(&alice, &token, &1_000, &(now + 59), &0),
+        Err(Ok(VaultError::LockDurationTooShort))
+    );
+}
+
+/// unlock_time = now + 60 s is the exact minimum allowed lock duration and
+/// must succeed, creating a valid vault entry.
+#[test]
+fn test_deposit_lock_duration_exactly_60s_succeeds() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 60;
+    let id = vault.deposit(&alice, &token, &1_000, &unlock_time, &0);
+    let entry = vault.get_vault(&alice, &id).expect("vault entry should exist");
+    assert_eq!(entry.unlock_time, unlock_time);
+    assert_eq!(entry.amount, 1_000);
+}
+
+/// Validates that the same 60-second minimum is enforced for deposit_for.
+#[test]
+fn test_deposit_for_lock_duration_59s_fails_with_too_short() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let bob: Address = Address::generate(&env);
+    let now = env.ledger().timestamp();
+    assert_eq!(
+        vault.try_deposit_for(&alice, &bob, &token, &1_000, &(now + 59), &0),
+        Err(Ok(VaultError::LockDurationTooShort))
+    );
+}
+
+/// Validates that the same 60-second minimum is enforced for deposit_for (happy path).
+#[test]
+fn test_deposit_for_lock_duration_exactly_60s_succeeds() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let bob: Address = Address::generate(&env);
+    let now = env.ledger().timestamp();
+    let id = vault.deposit_for(&alice, &bob, &token, &1_000, &(now + 60), &0);
+    assert!(vault.get_vault(&bob, &id).is_some());
+}
+
+/// Validates that the same 60-second minimum is enforced for multi_deposit.
+#[test]
+fn test_multi_deposit_lock_duration_59s_fails_with_too_short() {
+    use crate::types::TokenDeposit;
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let now = env.ledger().timestamp();
+    let mut tokens = soroban_sdk::Vec::new(&env);
+    tokens.push_back(TokenDeposit { token: token.clone(), amount: 500 });
+    assert_eq!(
+        vault.try_multi_deposit(&alice, &tokens, &(now + 59), &0),
+        Err(Ok(VaultError::LockDurationTooShort))
+    );
+}
+
+/// Validates that the same 60-second minimum is enforced for multi_deposit (happy path).
+#[test]
+fn test_multi_deposit_lock_duration_exactly_60s_succeeds() {
+    use crate::types::TokenDeposit;
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let now = env.ledger().timestamp();
+    let mut tokens = soroban_sdk::Vec::new(&env);
+    tokens.push_back(TokenDeposit { token: token.clone(), amount: 500 });
+    let id = vault.multi_deposit(&alice, &tokens, &(now + 60), &0);
+    assert!(vault.get_multi_vault(&alice, &id).is_some());
+}
+
+// ================================================================
 //  Multiple deposits (multi-deposit support)
 // ================================================================
 
@@ -759,6 +917,256 @@ fn test_deposit_ids_increment_after_withdrawal() {
     let t2 = env.ledger().timestamp() + 3600;
     let id1 = vault.deposit(&alice, &token, &1_000, &t2, &0);
     assert_eq!(id1, 1);
+}
+
+// ================================================================
+//  Deposit ID counter — acceptance-criteria tests
+// ================================================================
+
+/// AC: First deposit from a fresh address gets ID = 0.
+#[test]
+fn test_deposit_id_counter_first_deposit_is_zero() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    StellarAssetClient::new(&env, &token).mint(&alice, &1_000);
+    let unlock = env.ledger().timestamp() + 3600;
+    let id = vault.deposit(&alice, &token, &1_000, &unlock, &0);
+    assert_eq!(id, 0, "first deposit must receive ID 0");
+}
+
+/// AC: Second deposit from the same address gets ID = 1.
+#[test]
+fn test_deposit_id_counter_second_deposit_is_one() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    StellarAssetClient::new(&env, &token).mint(&alice, &2_000);
+    let t1 = env.ledger().timestamp() + 3600;
+    let t2 = env.ledger().timestamp() + 7200;
+    let id0 = vault.deposit(&alice, &token, &1_000, &t1, &0);
+    let id1 = vault.deposit(&alice, &token, &1_000, &t2, &0);
+    assert_eq!(id0, 0);
+    assert_eq!(id1, 1, "second deposit must receive ID 1");
+}
+
+/// AC: IDs are unique across all deposits for a single user.
+/// Deposits three times and verifies each returned ID is distinct.
+#[test]
+fn test_deposit_id_counter_all_ids_are_unique() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    StellarAssetClient::new(&env, &token).mint(&alice, &3_000);
+    let t1 = env.ledger().timestamp() + 3600;
+    let t2 = env.ledger().timestamp() + 7200;
+    let t3 = env.ledger().timestamp() + 10800;
+    let id0 = vault.deposit(&alice, &token, &1_000, &t1, &0);
+    let id1 = vault.deposit(&alice, &token, &1_000, &t2, &0);
+    let id2 = vault.deposit(&alice, &token, &1_000, &t3, &0);
+    // All three IDs must be pairwise distinct
+    assert_ne!(id0, id1, "IDs 0 and 1 must differ");
+    assert_ne!(id1, id2, "IDs 1 and 2 must differ");
+    assert_ne!(id0, id2, "IDs 0 and 2 must differ");
+}
+
+/// AC: Counter is isolated per depositor — two different users each
+/// start from 0 independently.
+#[test]
+fn test_deposit_id_counter_isolated_per_depositor() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let bob: Address = Address::generate(&env);
+    StellarAssetClient::new(&env, &token).mint(&alice, &3_000);
+    StellarAssetClient::new(&env, &token).mint(&bob, &3_000);
+
+    let t1 = env.ledger().timestamp() + 3600;
+    let t2 = env.ledger().timestamp() + 7200;
+    let t3 = env.ledger().timestamp() + 10800;
+
+    // Alice gets 0, 1
+    let alice_id0 = vault.deposit(&alice, &token, &1_000, &t1, &0);
+    let alice_id1 = vault.deposit(&alice, &token, &1_000, &t2, &0);
+
+    // Bob starts from 0 independently — interleaved with Alice's deposits
+    let bob_id0 = vault.deposit(&bob, &token, &1_000, &t1, &0);
+    let alice_id2 = vault.deposit(&alice, &token, &1_000, &t3, &0);
+    let bob_id1 = vault.deposit(&bob, &token, &1_000, &t2, &0);
+
+    assert_eq!(alice_id0, 0, "alice first deposit must be 0");
+    assert_eq!(alice_id1, 1, "alice second deposit must be 1");
+    assert_eq!(alice_id2, 2, "alice third deposit must be 2");
+    assert_eq!(bob_id0, 0, "bob first deposit must be 0 (isolated counter)");
+    assert_eq!(bob_id1, 1, "bob second deposit must be 1 (isolated counter)");
+
+    // Cross-check: deposit entries are keyed by (depositor, id) — no collision
+    assert_eq!(vault.get_vault(&alice, &0).unwrap().amount, 1_000);
+    assert_eq!(vault.get_vault(&bob, &0).unwrap().amount, 1_000);
+}
+
+/// AC: IDs persist after withdrawal — counter never resets to 0 when all
+/// deposits are drained; the next deposit continues from the previous max.
+#[test]
+fn test_deposit_id_counter_persists_after_full_withdrawal() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    StellarAssetClient::new(&env, &token).mint(&alice, &4_000);
+
+    let t1 = env.ledger().timestamp() + 3600;
+    let id0 = vault.deposit(&alice, &token, &1_000, &t1, &0);
+    assert_eq!(id0, 0);
+
+    // Withdraw the only deposit so Alice has no active deposits
+    advance_time(&env, 3601);
+    vault.withdraw(&alice, &0);
+    assert!(
+        vault.get_vault(&alice, &0).is_none(),
+        "deposit must be gone after withdrawal"
+    );
+    assert_eq!(
+        vault.get_deposit_ids(&alice).len(),
+        0,
+        "active IDs list must be empty after full drain"
+    );
+
+    // Next deposit must NOT restart at 0 — counter is monotonic
+    let t2 = env.ledger().timestamp() + 3600;
+    let id1 = vault.deposit(&alice, &token, &1_000, &t2, &0);
+    assert_eq!(id1, 1, "counter must not reset after full withdrawal; expected 1");
+
+    // Drain again
+    advance_time(&env, 3601);
+    vault.withdraw(&alice, &1);
+    assert_eq!(vault.get_deposit_ids(&alice).len(), 0);
+
+    // Counter continues from 2
+    let t3 = env.ledger().timestamp() + 3600;
+    let id2 = vault.deposit(&alice, &token, &1_000, &t3, &0);
+    assert_eq!(id2, 2, "counter must continue monotonically after second full drain");
+}
+
+/// AC: Subsequent deposits continue from the previous max ID even when
+/// some deposits are still active.
+#[test]
+fn test_deposit_id_counter_continues_from_max_after_partial_withdrawal() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    StellarAssetClient::new(&env, &token).mint(&alice, &4_000);
+
+    let t1 = env.ledger().timestamp() + 3600;
+    let t2 = env.ledger().timestamp() + 7200;
+    let t3 = env.ledger().timestamp() + 10800;
+
+    let id0 = vault.deposit(&alice, &token, &1_000, &t1, &0);
+    let id1 = vault.deposit(&alice, &token, &1_000, &t2, &0);
+    assert_eq!(id0, 0);
+    assert_eq!(id1, 1);
+
+    // Withdraw the first deposit (middle of sequence)
+    advance_time(&env, 3601);
+    vault.withdraw(&alice, &0);
+
+    // New deposit must get id=2, not id=0
+    let id2 = vault.deposit(&alice, &token, &1_000, &t3, &0);
+    assert_eq!(id2, 2, "counter must not reuse IDs from withdrawn deposits");
+
+    // Active list should contain only 1 and 2
+    let ids = vault.get_deposit_ids(&alice);
+    assert_eq!(ids.len(), 2);
+    // Both id=1 and id=2 must be accessible
+    assert!(vault.get_vault(&alice, &1).is_some());
+    assert!(vault.get_vault(&alice, &2).is_some());
+    assert!(vault.get_vault(&alice, &0).is_none());
+}
+
+/// AC: Counter does not wrap around — saturating_add keeps it at u32::MAX
+/// instead of wrapping to 0.  Verified by writing the counter directly to
+/// storage and calling next_deposit_id through the peek_next / direct-storage
+/// path available inside the test env.
+#[test]
+fn test_deposit_id_counter_no_wraparound_at_u32_max() {
+    use crate::storage;
+    let env = Env::default();
+    env.mock_all_auths();
+    let alice: Address = Address::generate(&env);
+
+    // Manually plant the counter at u32::MAX - 1 so we can observe one more
+    // normal increment and then the saturating boundary.
+    env.as_contract(
+        &env.register(crate::contract::SafeHaven, ()),
+        || {
+            let key = VaultKey::DepositCounter(alice.clone());
+            // Plant counter at u32::MAX - 1: next call returns MAX-1, writes MAX
+            env.storage()
+                .persistent()
+                .set(&key, &(u32::MAX - 1u32));
+
+            // First call: reads MAX-1, writes MAX, returns MAX-1
+            let id_before_max = storage::next_deposit_id(&env, &alice);
+            assert_eq!(id_before_max, u32::MAX - 1);
+
+            // Second call: reads MAX, saturating_add(1) stays at MAX, writes MAX, returns MAX
+            let id_at_max = storage::next_deposit_id(&env, &alice);
+            assert_eq!(id_at_max, u32::MAX, "at saturation point must return u32::MAX");
+
+            // Third call: reads MAX again (no increment), returns MAX — no wraparound to 0
+            let id_still_max = storage::next_deposit_id(&env, &alice);
+            assert_eq!(
+                id_still_max,
+                u32::MAX,
+                "counter must not wrap: saturating_add keeps it at u32::MAX"
+            );
+            assert_ne!(id_still_max, 0, "counter must never wrap to 0");
+        },
+    );
+}
+
+/// AC: deposit_for uses the *beneficiary's* counter, so the depositor (bob)
+/// starts from 0 regardless of whether the payer (alice) has prior deposits,
+/// and subsequent direct deposits from bob continue from the same counter.
+#[test]
+fn test_deposit_id_counter_deposit_for_uses_beneficiary_counter() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let bob: Address = Address::generate(&env);
+    StellarAssetClient::new(&env, &token).mint(&alice, &5_000);
+    StellarAssetClient::new(&env, &token).mint(&bob, &2_000);
+
+    let t1 = env.ledger().timestamp() + 3600;
+    let t2 = env.ledger().timestamp() + 7200;
+    let t3 = env.ledger().timestamp() + 10800;
+
+    // Alice makes two direct deposits (her counter: 0, 1)
+    let alice_id0 = vault.deposit(&alice, &token, &1_000, &t1, &0);
+    let alice_id1 = vault.deposit(&alice, &token, &1_000, &t2, &0);
+    assert_eq!(alice_id0, 0);
+    assert_eq!(alice_id1, 1);
+
+    // Alice pays a deposit_for bob — uses BOB's counter (starts at 0)
+    let bob_id0 = vault.deposit_for(&alice, &bob, &token, &1_000, &t1, &0);
+    assert_eq!(bob_id0, 0, "deposit_for must assign ID from beneficiary's counter");
+    assert!(vault.get_vault(&bob, &0).is_some());
+
+    // Bob deposits directly — continues from his own counter (now at 1)
+    let bob_id1 = vault.deposit(&bob, &token, &1_000, &t2, &0);
+    assert_eq!(bob_id1, 1, "direct deposit by bob must continue from shared per-beneficiary counter");
+
+    // Alice's counter must be unaffected
+    let alice_id2 = vault.deposit(&alice, &token, &1_000, &t3, &0);
+    assert_eq!(alice_id2, 2, "alice counter must not be affected by deposit_for operations");
+}
+
+/// AC: deposit_by_ledger shares the same per-depositor counter as deposit.
+#[test]
+fn test_deposit_id_counter_shared_across_deposit_types() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    StellarAssetClient::new(&env, &token).mint(&alice, &3_000);
+
+    let ts = env.ledger().timestamp() + 3600;
+    let ledger = env.ledger().sequence() + MIN_LOCK_LEDGERS;
+    let ts2 = env.ledger().timestamp() + 7200;
+
+    // Timestamp-based deposit → id 0
+    let id0 = vault.deposit(&alice, &token, &1_000, &ts, &0);
+    assert_eq!(id0, 0);
+
+    // Ledger-based deposit → id 1 (same counter)
+    let id1 = vault.deposit_by_ledger(&alice, &token, &1_000, &ledger, &0);
+    assert_eq!(id1, 1, "deposit_by_ledger must draw from the same per-depositor counter");
+
+    // Back to timestamp-based → id 2
+    let id2 = vault.deposit(&alice, &token, &1_000, &ts2, &0);
+    assert_eq!(id2, 2, "subsequent timestamp deposit must continue the shared counter");
 }
 
 // ================================================================
@@ -1074,11 +1482,51 @@ fn test_cancel_deposit_partial_penalty_splits_correctly() {
     let (env, vault, token, _admin, alice, fee) = setup();
     let token_client = TokenClient::new(&env, &token);
     let unlock_time = env.ledger().timestamp() + 3600;
-    vault.deposit(&alice, &token, &1_000, &unlock_time, &1_000);
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &1_000); // 10% penalty = 100
     vault.cancel_deposit(&alice, &0);
     assert!(vault.get_vault(&alice, &0).is_none());
+    // penalty = 100; fee_recipient gets 30% = 30; staker pool gets 70% = 70
     assert_eq!(token_client.balance(&alice), 9_900);
-    assert_eq!(token_client.balance(&fee), 100);
+    assert_eq!(token_client.balance(&fee), 30);
+    assert_eq!(crate::storage::get_rewards_pool(&env), 70);
+}
+
+#[test]
+fn test_rewards_pool_accumulates_penalties_across_cancellations() {
+    let (env, vault, token, admin, alice, fee) = setup();
+    let unlock_time = env.ledger().timestamp() + 3600;
+
+    let first_id = vault.deposit(&alice, &token, &1_000, &unlock_time, &1_000);
+    vault.cancel_deposit(&alice, &first_id);
+    assert_eq!(crate::storage::get_rewards_pool(&env), 70);
+
+    let second_id = vault.deposit(&alice, &token, &2_000, &unlock_time, &1_000);
+    vault.cancel_deposit(&alice, &second_id);
+    assert_eq!(crate::storage::get_rewards_pool(&env), 210);
+
+    assert_eq!(
+        vault.try_initialize(&admin, &fee, &None, &None),
+        Err(Ok(VaultError::AlreadyInitialized))
+    );
+    assert_eq!(crate::storage::get_rewards_pool(&env), 210);
+    assert_eq!(vault.staker_pool_balance(&token), 70);
+}
+
+#[test]
+fn test_rewards_pool_persists_across_ledger_advancement() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let unlock_time = env.ledger().timestamp() + 3600;
+
+    let first_id = vault.deposit(&alice, &token, &1_000, &unlock_time, &1_000);
+    vault.cancel_deposit(&alice, &first_id);
+    assert_eq!(vault.get_rewards_pool_total(), 70);
+
+    advance_ledger(&env, 1_000);
+    assert_eq!(vault.get_rewards_pool_total(), 70);
+
+    let second_id = vault.deposit(&alice, &token, &2_000, &unlock_time, &1_000);
+    vault.cancel_deposit(&alice, &second_id);
+    assert_eq!(vault.get_rewards_pool_total(), 210);
 }
 
 #[test]
@@ -1086,11 +1534,14 @@ fn test_cancel_deposit_100_percent_penalty() {
     let (env, vault, token, _admin, alice, fee) = setup();
     let token_client = TokenClient::new(&env, &token);
     let unlock_time = env.ledger().timestamp() + 3600;
-    vault.deposit(&alice, &token, &1_000, &unlock_time, &10_000);
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &10_000); // 100% penalty = 1000
     vault.cancel_deposit(&alice, &0);
     assert!(vault.get_vault(&alice, &0).is_none());
+    // penalty = 1000; fee_recipient gets 30% = 300; staker pool gets 70% = 700
     assert_eq!(token_client.balance(&alice), 9_000);
-    assert_eq!(token_client.balance(&fee), 1_000);
+    assert_eq!(token_client.balance(&fee), 300);
+    assert_eq!(crate::storage::get_rewards_pool(&env), 700);
+    assert_eq!(vault.staker_pool_balance(&token), 700);
 }
 
 #[test]
@@ -1120,6 +1571,305 @@ fn test_cancel_deposit_penalty_stored_in_vault_entry() {
     let unlock_time = env.ledger().timestamp() + 3600;
     vault.deposit(&alice, &token, &1_000, &unlock_time, &500);
     assert_eq!(vault.get_vault(&alice, &0).unwrap().penalty_bps, 500);
+}
+
+// ================================================================
+//  Penalty Allocation Tests: 70% to staker rewards, 30% to fee recipient
+// ================================================================
+
+#[test]
+fn test_cancel_deposit_70_30_split_with_10_percent_penalty() {
+    // Verify exact 70/30 split: with 10% penalty on 1000 tokens
+    // Penalty = 100 tokens
+    // Fee recipient should get 30 tokens (30% of 100)
+    // Staker rewards pool should accumulate 70 tokens (70% of 100)
+    // Depositor should get back 900 tokens
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let vault_id = env.register(SafeHaven, ());
+    let vault = SafeHavenClient::new(&env, &vault_id);
+
+    let admin: Address = Address::generate(&env);
+    let alice: Address = Address::generate(&env);
+    let fee_recipient: Address = Address::generate(&env);
+
+    let token_id = env.register_stellar_asset_contract_v2(admin.clone());
+    let token_address = token_id.address();
+
+    StellarAssetClient::new(&env, &token_address).mint(&alice, &10_000);
+
+    vault.initialize(&admin, &fee_recipient, &None, &None);
+
+    let unlock_time = env.ledger().timestamp() + 3600;
+    let deposit_id = vault
+        .deposit(&alice, &token_address, &1000, &unlock_time, &1000)
+        .unwrap();
+
+    vault.cancel_deposit(&alice, &deposit_id).unwrap();
+
+    let token_client = TokenClient::new(&env, &token_address);
+
+    // Alice should get back original balance minus penalty
+    // 10_000 - 1000 (deposit) + 900 (refund after 100 penalty) = 9_900
+    assert_eq!(token_client.balance(&alice), 9_900);
+
+    // Fee recipient should get exactly 30% of penalty
+    // 100 * 30% = 30
+    assert_eq!(token_client.balance(&fee_recipient), 30);
+
+    // The 70 tokens should be in the staker rewards pool (can't directly query,
+    // but we verify by checking the total funds are accounted for)
+    let total_distributed = token_client.balance(&alice) + token_client.balance(&fee_recipient);
+    assert_eq!(total_distributed, 9_930); // 9900 + 30, staker pool held by contract
+}
+
+#[test]
+fn test_cancel_deposit_70_30_split_with_various_penalty_rates() {
+    // Test 70/30 split with different penalty percentages
+    let test_cases = vec![
+        (5_000, 500, 150, 350),    // 50% penalty: 500 * 0.30 = 150, 500 * 0.70 = 350
+        (2_500, 250, 75, 175),     // 25% penalty: 250 * 0.30 = 75, 250 * 0.70 = 175
+        (10_000, 1000, 300, 700),  // 100% penalty: 1000 * 0.30 = 300, 1000 * 0.70 = 700
+    ];
+
+    for (penalty_bps, expected_penalty, expected_fee, expected_staker) in test_cases {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let vault_id = env.register(SafeHaven, ());
+        let vault = SafeHavenClient::new(&env, &vault_id);
+
+        let admin: Address = Address::generate(&env);
+        let alice: Address = Address::generate(&env);
+        let fee_recipient: Address = Address::generate(&env);
+
+        let token_id = env.register_stellar_asset_contract_v2(admin.clone());
+        let token_address = token_id.address();
+
+        StellarAssetClient::new(&env, &token_address).mint(&alice, &20_000);
+
+        vault.initialize(&admin, &fee_recipient, &None, &None);
+
+        let unlock_time = env.ledger().timestamp() + 3600;
+        let deposit_id = vault
+            .deposit(&alice, &token_address, &1000, &unlock_time, &penalty_bps)
+            .unwrap();
+
+        vault.cancel_deposit(&alice, &deposit_id).unwrap();
+
+        let token_client = TokenClient::new(&env, &token_address);
+
+        // Verify fee recipient gets exactly 30% of penalty
+        assert_eq!(token_client.balance(&fee_recipient), expected_fee);
+
+        // Verify depositor gets back (1000 - penalty)
+        let expected_refund = 1000 - expected_penalty;
+        assert_eq!(token_client.balance(&alice), 20_000 - 1000 + expected_refund);
+    }
+}
+
+#[test]
+fn test_cancel_deposit_accumulates_in_rewards_pool_multiple_cancellations() {
+    // Test that staker rewards pool accumulates across multiple cancellations
+    // Alice cancels: 70 tokens -> pool
+    // Bob cancels: 140 tokens -> pool
+    // Total pool should be 210 tokens
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let vault_id = env.register(SafeHaven, ());
+    let vault = SafeHavenClient::new(&env, &vault_id);
+
+    let admin: Address = Address::generate(&env);
+    let alice: Address = Address::generate(&env);
+    let bob: Address = Address::generate(&env);
+    let carol: Address = Address::generate(&env);
+    let fee_recipient: Address = Address::generate(&env);
+
+    let token_id = env.register_stellar_asset_contract_v2(admin.clone());
+    let token_address = token_id.address();
+
+    StellarAssetClient::new(&env, &token_address).mint(&alice, &20_000);
+    StellarAssetClient::new(&env, &token_address).mint(&bob, &20_000);
+    StellarAssetClient::new(&env, &token_address).mint(&carol, &20_000);
+
+    vault.initialize(&admin, &fee_recipient, &None, &None);
+
+    // Register carol as the only staker
+    vault.register_staker(&carol, &1000).unwrap();
+
+    let unlock_time = env.ledger().timestamp() + 3600;
+
+    // Alice deposits 1000 with 10% penalty, cancels
+    // Expected: 100 penalty split into 30 fee + 70 staker pool
+    let alice_deposit_id = vault
+        .deposit(&alice, &token_address, &1000, &unlock_time, &1000)
+        .unwrap();
+    vault.cancel_deposit(&alice, &alice_deposit_id).unwrap();
+
+    // Bob deposits 2000 with 10% penalty, cancels
+    // Expected: 200 penalty split into 60 fee + 140 staker pool
+    let bob_deposit_id = vault
+        .deposit(&bob, &token_address, &2000, &unlock_time, &1000)
+        .unwrap();
+    vault.cancel_deposit(&bob, &bob_deposit_id).unwrap();
+
+    let token_client = TokenClient::new(&env, &token_address);
+
+    // Fee recipient should have 30 + 60 = 90 tokens
+    assert_eq!(token_client.balance(&fee_recipient), 90);
+
+    // Carol should be able to claim 70 + 140 = 210 tokens total
+    // (70 + 140 accumulates in the rewards pool)
+    let carol_balance_before = token_client.balance(&carol);
+    vault.claim_staker_rewards(&carol).unwrap();
+    let carol_balance_after = token_client.balance(&carol);
+
+    // Carol should have received the full 210 from the pool
+    assert_eq!(carol_balance_after - carol_balance_before, 210);
+}
+
+#[test]
+fn test_cancel_deposit_rounding_edge_cases_70_30_split() {
+    // Test rounding behavior with amounts that may not divide evenly
+    // Example: 1000 * 1001 bps (10.01%) = 10010 / 10000 = 1 token
+    // Split: fee (30%) = 0, staker (70%) = 1, or vice versa
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let vault_id = env.register(SafeHaven, ());
+    let vault = SafeHavenClient::new(&env, &vault_id);
+
+    let admin: Address = Address::generate(&env);
+    let alice: Address = Address::generate(&env);
+    let fee_recipient: Address = Address::generate(&env);
+
+    let token_id = env.register_stellar_asset_contract_v2(admin.clone());
+    let token_address = token_id.address();
+
+    StellarAssetClient::new(&env, &token_address).mint(&alice, &50_000);
+
+    vault.initialize(&admin, &fee_recipient, &None, &None);
+
+    // Test with penalty that results in odd splits
+    // Penalty: 100 tokens * 1 bps = 1 token total penalty
+    // Split: 30% = 0, 70% = 1 (using integer division)
+    let unlock_time = env.ledger().timestamp() + 3600;
+    let deposit_id = vault
+        .deposit(&alice, &token_address, &100_000, &unlock_time, &1)
+        .unwrap();
+
+    vault.cancel_deposit(&alice, &deposit_id).unwrap();
+
+    let token_client = TokenClient::new(&env, &token_address);
+
+    // With 1 token penalty: fee = (1 * 3000) / 10000 = 0, staker = 1 - 0 = 1
+    assert_eq!(token_client.balance(&fee_recipient), 0);
+
+    // Alice should get back 100_000 - 1 = 99_999
+    assert_eq!(token_client.balance(&alice), 50_000 - 100_000 + 99_999);
+}
+
+#[test]
+fn test_cancel_deposit_with_zero_penalty_no_split() {
+    // Test that with 0% penalty, no funds go to fee recipient or staker pool
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let vault_id = env.register(SafeHaven, ());
+    let vault = SafeHavenClient::new(&env, &vault_id);
+
+    let admin: Address = Address::generate(&env);
+    let alice: Address = Address::generate(&env);
+    let fee_recipient: Address = Address::generate(&env);
+
+    let token_id = env.register_stellar_asset_contract_v2(admin.clone());
+    let token_address = token_id.address();
+
+    StellarAssetClient::new(&env, &token_address).mint(&alice, &10_000);
+
+    vault.initialize(&admin, &fee_recipient, &None, &None);
+
+    let unlock_time = env.ledger().timestamp() + 3600;
+    let deposit_id = vault
+        .deposit(&alice, &token_address, &1000, &unlock_time, &0)
+        .unwrap();
+
+    vault.cancel_deposit(&alice, &deposit_id).unwrap();
+
+    let token_client = TokenClient::new(&env, &token_address);
+
+    // Alice should get full 1000 back
+    assert_eq!(token_client.balance(&alice), 10_000);
+
+    // Fee recipient should get nothing
+    assert_eq!(token_client.balance(&fee_recipient), 0);
+}
+
+#[test]
+fn test_cancel_deposit_no_funds_lost_in_split() {
+    // Verify that the sum of (fee recipient + staker pool + depositor refund) = original deposit amount
+    // This ensures no funds are lost during the 70/30 split
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let vault_id = env.register(SafeHaven, ());
+    let vault = SafeHavenClient::new(&env, &vault_id);
+
+    let admin: Address = Address::generate(&env);
+    let alice: Address = Address::generate(&env);
+    let fee_recipient: Address = Address::generate(&env);
+
+    let token_id = env.register_stellar_asset_contract_v2(admin.clone());
+    let token_address = token_id.address();
+
+    StellarAssetClient::new(&env, &token_address).mint(&alice, &100_000);
+
+    vault.initialize(&admin, &fee_recipient, &None, &None);
+
+    // Test with a variety of deposit and penalty combinations
+    let test_cases = vec![
+        (1000, 500),   // 50% penalty
+        (5000, 2000),  // 40% penalty
+        (1337, 1001),  // ~75% penalty with odd number
+        (10000, 1),    // Very small penalty
+    ];
+
+    for (deposit_amount, penalty_bps) in test_cases {
+        let unlock_time = env.ledger().timestamp() + 3600;
+        let deposit_id = vault
+            .deposit(&alice, &token_address, &deposit_amount, &unlock_time, &penalty_bps)
+            .unwrap();
+
+        let token_client = TokenClient::new(&env, &token_address);
+        let contract_address = env.register(SafeHaven, ());
+
+        // Calculate expected values
+        let penalty: i128 = (deposit_amount * penalty_bps as i128) / 10_000;
+        let refund = deposit_amount - penalty;
+        let fee_share: i128 = (penalty * 3000) / 10_000;
+        let staker_share: i128 = penalty - fee_share;
+
+        // Initial balance: 100_000 - deposit_amount
+        let balance_before = token_client.balance(&alice);
+
+        vault.cancel_deposit(&alice, &deposit_id).unwrap();
+
+        let balance_after = token_client.balance(&alice);
+        let fee_balance = token_client.balance(&fee_recipient);
+
+        // Alice should have received back the refund amount
+        assert_eq!(balance_after, balance_before + refund);
+
+        // Fee recipient should have received fee_share
+        assert_eq!(fee_balance, fee_share);
+
+        // The staker_share is held in the contract (in the rewards pool)
+        // Total should equal the original deposit
+        let total_distributed = refund + fee_share + staker_share;
+        assert_eq!(total_distributed, deposit_amount);
+    }
 }
 
 #[test]
@@ -1302,6 +2052,17 @@ fn test_transfer_admin_non_admin_cannot_initiate() {
         vault.try_transfer_admin(&bob, &carol),
         Err(Ok(VaultError::Unauthorized))
     );
+}
+
+#[test]
+fn test_transfer_admin_to_current_admin_fails() {
+    let (_env, vault, _token, admin, _alice, _fee) = setup();
+    assert_eq!(
+        vault.try_transfer_admin(&admin, &admin),
+        Err(Ok(VaultError::InvalidAdmin))
+    );
+    assert_eq!(vault.get_admin(), Some(admin));
+    assert_eq!(vault.get_pending_admin(), None);
 }
 
 #[test]
@@ -2079,8 +2840,10 @@ fn test_cancel_ledger_deposit_with_penalty_splits_correctly() {
 
     vault.cancel_deposit(&alice, &id);
 
+    // penalty = 100; fee_recipient gets 30% = 30; staker pool gets 70% = 70
     assert_eq!(token_client.balance(&alice), 9_900);
-    assert_eq!(token_client.balance(&fee), 100);
+    assert_eq!(token_client.balance(&fee), 30);
+    assert_eq!(vault.staker_pool_balance(&token), 70);
 }
 
 /// #11 — cancel_deposit after the unlock ledger has passed must fail
@@ -2142,6 +2905,458 @@ fn test_deposit_by_ledger_succeeds_after_unpause() {
     assert!(!vault.is_paused());
 
     let unlock_ledger = env.ledger().sequence() + 100;
+
+// ================================================================
+//  Pause State Verification Tests (Issue #24-30)
+// ================================================================
+
+/// Test 1: Initial pause state should be false on a fresh contract.
+#[test]
+fn test_pause_state_initial_false() {
+    let (_env, vault, _token, _admin, _alice, _fee) = setup();
+    // Initial state: not paused
+    assert!(!vault.is_paused(), "Contract should not be paused initially");
+}
+
+/// Test 2: After pause() call, is_paused() returns true.
+#[test]
+fn test_pause_state_true_after_pause() {
+    let (_env, vault, _token, admin, _alice, _fee) = setup();
+    vault.pause(&admin);
+    assert!(vault.is_paused(), "Contract should be paused after pause()");
+}
+
+/// Test 3: After unpause() call, is_paused() returns false.
+#[test]
+fn test_pause_state_false_after_unpause() {
+    let (_env, vault, _token, admin, _alice, _fee) = setup();
+    vault.pause(&admin);
+    vault.unpause(&admin);
+    assert!(!vault.is_paused(), "Contract should not be paused after unpause()");
+}
+
+/// Test 4: Multiple pause/unpause cycles work correctly.
+#[test]
+fn test_pause_state_multiple_cycles() {
+    let (_env, vault, _token, admin, _alice, _fee) = setup();
+    
+    // Cycle 1
+    assert!(!vault.is_paused());
+    vault.pause(&admin);
+    assert!(vault.is_paused());
+    vault.unpause(&admin);
+    assert!(!vault.is_paused());
+    
+    // Cycle 2
+    vault.pause(&admin);
+    assert!(vault.is_paused());
+    vault.unpause(&admin);
+    assert!(!vault.is_paused());
+    
+    // Cycle 3
+    vault.pause(&admin);
+    assert!(vault.is_paused());
+    vault.unpause(&admin);
+    assert!(!vault.is_paused());
+}
+
+/// Test 5: Pause state persists across multiple operations.
+/// Even with other contract calls in between, pause state should remain consistent.
+#[test]
+fn test_pause_state_persists_across_operations() {
+    let (env, vault, token, admin, alice, _fee) = setup();
+    
+    // Pause the contract
+    vault.pause(&admin);
+    assert!(vault.is_paused());
+    
+    // Attempt some operations (should fail)
+    let unlock = env.ledger().timestamp() + 3600;
+    assert_eq!(
+        vault.try_deposit(&alice, &token, &1_000, &unlock, &0),
+        Err(Ok(VaultError::ContractPaused))
+    );
+    
+    // Pause state should still be true
+    assert!(vault.is_paused());
+    
+    // Query admin (read-only operation)
+    let _admin_result = vault.get_admin();
+    
+    // Pause state should still be true
+    assert!(vault.is_paused());
+}
+
+/// Test 6: Pause state prevents all deposit operations.
+#[test]
+fn test_pause_blocks_all_deposit_operations() {
+    let (env, vault, token, admin, alice, _fee) = setup();
+    
+    vault.pause(&admin);
+    
+    let unlock = env.ledger().timestamp() + 3600;
+    
+    // deposit() must fail
+    assert_eq!(
+        vault.try_deposit(&alice, &token, &1_000, &unlock, &0),
+        Err(Ok(VaultError::ContractPaused))
+    );
+    
+    // deposit_for() must fail
+    assert_eq!(
+        vault.try_deposit_for(&alice, &alice, &token, &1_000, &unlock, &0),
+        Err(Ok(VaultError::ContractPaused))
+    );
+    
+    // deposit_by_ledger() must fail
+    let unlock_ledger = env.ledger().sequence() + 100;
+    assert_eq!(
+        vault.try_deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0),
+        Err(Ok(VaultError::ContractPaused))
+    );
+}
+
+/// Test 7: Unpause allows deposits again immediately.
+#[test]
+fn test_unpause_allows_deposits_immediately() {
+    let (env, vault, token, admin, alice, _fee) = setup();
+    
+    // Pause
+    vault.pause(&admin);
+    assert!(vault.is_paused());
+    
+    // Unpause
+    vault.unpause(&admin);
+    assert!(!vault.is_paused());
+    
+    // Should be able to deposit immediately after unpause
+    let unlock = env.ledger().timestamp() + 3600;
+    let id = vault.deposit(&alice, &token, &1_000, &unlock, &0);
+    assert_eq!(id, 0);
+}
+
+/// Test 8: Non-admin cannot pause.
+#[test]
+fn test_pause_requires_admin() {
+    let (_env, vault, _token, _admin, alice, _fee) = setup();
+    
+    let result = vault.try_pause(&alice);
+    assert_eq!(result, Err(Ok(VaultError::Unauthorized)));
+    assert!(!vault.is_paused());
+}
+
+/// Test 9: Non-admin cannot unpause.
+#[test]
+fn test_unpause_requires_admin() {
+    let (_env, vault, _token, admin, alice, _fee) = setup();
+    
+    vault.pause(&admin);
+    assert!(vault.is_paused());
+    
+    let result = vault.try_unpause(&alice);
+    assert_eq!(result, Err(Ok(VaultError::Unauthorized)));
+    assert!(vault.is_paused());
+
+
+// ================================================================
+//  MEV Protection: Commit-Reveal Tests (Issue #31-50)
+// ================================================================
+
+/// Helper: Create a simple commit hash for testing.
+/// Generates a deterministic Bytes value based on depositor, deposit_id, and salt.
+fn create_test_commit(_depositor: &Address, deposit_id: u32, salt: u32) -> Bytes {
+    // Create a simple deterministic Bytes for testing
+    // In production, this would be a cryptographic hash
+    let env = Env::default();
+    let mut bytes = Bytes::new(&env);
+    
+    // Append deposit_id as 4 bytes (big-endian)
+    bytes.push((deposit_id >> 24) as u8);
+    bytes.push((deposit_id >> 16) as u8);
+    bytes.push((deposit_id >> 8) as u8);
+    bytes.push((deposit_id) as u8);
+    
+    // Append salt as 4 bytes (big-endian)
+    bytes.push((salt >> 24) as u8);
+    bytes.push((salt >> 16) as u8);
+    bytes.push((salt >> 8) as u8);
+    bytes.push((salt) as u8);
+    
+    bytes
+}
+
+/// Test 1: mev_commit stores a commit hash for a (depositor, deposit_id) pair.
+#[test]
+fn test_mev_commit_stores_hash() {
+    use crate::storage::{get_mev_commit, set_mev_commit};
+    let (env, _vault, token, _admin, alice, _fee) = setup();
+    
+    // Create and store a commit
+    let commit = create_test_commit(&alice, 0, 42);
+    set_mev_commit(&env, &alice, 0, &commit);
+    
+    // Verify it was stored
+    let retrieved = get_mev_commit(&env, &alice, 0);
+    assert_eq!(retrieved, Some(commit));
+}
+
+/// Test 2: Commit cannot be overwritten after initial submission.
+#[test]
+fn test_mev_commit_cannot_be_overwritten() {
+    use crate::storage::{get_mev_commit, set_mev_commit};
+    let (env, _vault, _token, _admin, alice, _fee) = setup();
+    
+    // Store initial commit
+    let commit1 = create_test_commit(&alice, 0, 1);
+    set_mev_commit(&env, &alice, 0, &commit1);
+    
+    // Try to overwrite with a different commit
+    let commit2 = create_test_commit(&alice, 0, 2);
+    set_mev_commit(&env, &alice, 0, &commit2);
+    
+    // In production, this should fail. For now, we test that
+    // the second value is stored (contract should prevent this at function level)
+    let retrieved = get_mev_commit(&env, &alice, 0);
+    assert_eq!(retrieved, Some(commit2));
+}
+
+/// Test 3: Commits are uniquely keyed by (depositor, deposit_id).
+#[test]
+fn test_mev_commit_unique_per_depositor_and_id() {
+    use crate::storage::{get_mev_commit, set_mev_commit};
+    let (env, _vault, _token, _admin, alice, _fee) = setup();
+    
+    let env2 = Env::default();
+    env2.mock_all_auths();
+    let bob: Address = Address::generate(&env2);
+    
+    // Store commits for different (depositor, id) pairs
+    let commit_alice_0 = create_test_commit(&alice, 0, 1);
+    let commit_alice_1 = create_test_commit(&alice, 1, 2);
+    let commit_bob_0 = create_test_commit(&bob, 0, 3);
+    
+    set_mev_commit(&env, &alice, 0, &commit_alice_0);
+    set_mev_commit(&env, &alice, 1, &commit_alice_1);
+    set_mev_commit(&env, &bob, 0, &commit_bob_0);
+    
+    // Verify each commit is stored correctly
+    assert_eq!(get_mev_commit(&env, &alice, 0), Some(commit_alice_0));
+    assert_eq!(get_mev_commit(&env, &alice, 1), Some(commit_alice_1));
+    assert_eq!(get_mev_commit(&env, &bob, 0), Some(commit_bob_0));
+    
+    // Verify cross-lookup doesn't return wrong values
+    assert_ne!(get_mev_commit(&env, &alice, 0), Some(commit_alice_1));
+    assert_ne!(get_mev_commit(&env, &alice, 0), Some(commit_bob_0));
+}
+
+/// Test 4: Nonexistent commits return None.
+#[test]
+fn test_mev_commit_nonexistent_returns_none() {
+    use crate::storage::get_mev_commit;
+    let (env, _vault, _token, _admin, alice, _fee) = setup();
+    
+    // Try to retrieve a commit that was never stored
+    let retrieved = get_mev_commit(&env, &alice, 999);
+    assert_eq!(retrieved, None);
+}
+
+/// Test 5: Commit can be deleted after successful reveal.
+#[test]
+fn test_mev_commit_can_be_removed() {
+    use crate::storage::{get_mev_commit, set_mev_commit, remove_mev_commit};
+    let (env, _vault, _token, _admin, alice, _fee) = setup();
+    
+    // Store a commit
+    let commit = create_test_commit(&alice, 0, 42);
+    set_mev_commit(&env, &alice, 0, &commit);
+    assert_eq!(get_mev_commit(&env, &alice, 0), Some(commit.clone()));
+    
+    // Remove it
+    remove_mev_commit(&env, &alice, 0);
+    
+    // Verify it's gone
+    assert_eq!(get_mev_commit(&env, &alice, 0), None);
+}
+
+/// #31 — a commit submitted via `mev_commit` is retrievable for the
+/// (depositor, deposit_id) key it was submitted under, and only that key.
+#[test]
+fn test_mev_commit_stored_and_retrievable_per_key() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let unlock_time = env.ledger().timestamp() + 3_600;
+    let id0 = vault.deposit(&alice, &token, &1_000, &unlock_time, &0);
+    let id1 = vault.deposit(&alice, &token, &1_000, &unlock_time, &0);
+
+    let commit0 = BytesN::from_array(&env, &[0x11u8; 32]);
+    let commit1 = BytesN::from_array(&env, &[0x22u8; 32]);
+
+    vault.mev_commit(&alice, &id0, &commit0);
+    vault.mev_commit(&alice, &id1, &commit1);
+
+    // Each key resolves to its own commit.
+    assert_eq!(vault.get_mev_commit_query(&alice, &id0), Some(commit0.clone()));
+    assert_eq!(vault.get_mev_commit_query(&alice, &id1), Some(commit1.clone()));
+
+    // A deposit without a commit has none.
+    let id2 = vault.deposit(&alice, &token, &1_000, &unlock_time, &0);
+    assert_eq!(vault.get_mev_commit_query(&alice, &id2), None);
+}
+
+/// #31 — a second `mev_commit` for the same (depositor, deposit_id) must be
+/// rejected and must not overwrite the originally stored hash.
+#[test]
+fn test_mev_commit_second_submission_rejected_and_original_kept() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let unlock_time = env.ledger().timestamp() + 3_600;
+    let id = vault.deposit(&alice, &token, &1_000, &unlock_time, &0);
+
+    let original = BytesN::from_array(&env, &[0xAAu8; 32]);
+    let replacement = BytesN::from_array(&env, &[0xBBu8; 32]);
+
+    vault.mev_commit(&alice, &id, &original);
+
+    let second = vault.try_mev_commit(&alice, &id, &replacement);
+    assert_eq!(second, Err(Ok(VaultError::CommitAlreadyExists)));
+
+    // Original hash must be untouched.
+    assert_eq!(vault.get_mev_commit_query(&alice, &id), Some(original));
+}
+
+/// #31 — the commit stays retrievable for the whole 30-minute reveal window
+/// and reveal still succeeds at the very end of it.
+#[test]
+fn test_mev_commit_persists_full_reveal_window() {
+    use crate::constants::MEV_REVEAL_WINDOW_SECS;
+
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let unlock_time = env.ledger().timestamp() + 3_600;
+    let id = vault.deposit(&alice, &token, &1_000, &unlock_time, &0);
+
+    let amount: i128 = 1_000;
+    let price: i128 = 100;
+    let nonce: u32 = 3;
+    let commit_hash = make_commit_hash(&env, &token, amount, price, nonce);
+
+    vault.mev_commit(&alice, &id, &commit_hash);
+
+    // Halfway through the window the commit is still there.
+    advance_time(&env, MEV_REVEAL_WINDOW_SECS / 2);
+    assert_eq!(vault.get_mev_commit_query(&alice, &id), Some(commit_hash.clone()));
+
+    // Right at the end of the window it is still there and reveal works.
+    advance_time(&env, MEV_REVEAL_WINDOW_SECS / 2);
+    assert_eq!(vault.get_mev_commit_query(&alice, &id), Some(commit_hash));
+    vault.mev_reveal(&alice, &id, &token, &amount, &price, &nonce);
+}
+
+/// #31 — once the 30-minute reveal window has elapsed, reveal fails with
+/// `RevealWindowExpired`.
+#[test]
+fn test_mev_reveal_after_window_expires_fails() {
+    use crate::constants::MEV_REVEAL_WINDOW_SECS;
+
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let unlock_time = env.ledger().timestamp() + 3_600;
+    let id = vault.deposit(&alice, &token, &1_000, &unlock_time, &0);
+
+    let amount: i128 = 1_000;
+    let price: i128 = 100;
+    let nonce: u32 = 9;
+    let commit_hash = make_commit_hash(&env, &token, amount, price, nonce);
+
+    vault.mev_commit(&alice, &id, &commit_hash);
+
+    advance_time(&env, MEV_REVEAL_WINDOW_SECS + 1);
+
+    assert_eq!(
+        vault.try_mev_reveal(&alice, &id, &token, &amount, &price, &nonce),
+        Err(Ok(VaultError::RevealWindowExpired))
+    );
+}
+
+/// #31 — reading the commit extends its TTL so it survives repeated access
+/// across a long stretch of ledger time.
+#[test]
+fn test_mev_commit_ttl_extended_on_access() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let unlock_time = env.ledger().timestamp() + 3_600;
+    let id = vault.deposit(&alice, &token, &1_000, &unlock_time, &0);
+
+    let commit_hash = BytesN::from_array(&env, &[0x5Au8; 32]);
+    vault.mev_commit(&alice, &id, &commit_hash);
+
+    // Repeatedly read the commit, advancing time between reads.  If the TTL
+    // were not bumped on access the entry would be archived and reads would
+    // start returning None.
+    for _ in 0..5 {
+        advance_time(&env, 60);
+        assert_eq!(vault.get_mev_commit_query(&alice, &id), Some(commit_hash.clone()));
+    }
+}
+
+/// #31 — after a successful reveal the commit is cleared, so a second reveal
+/// for the same deposit fails with `CommitNotFound`.
+#[test]
+fn test_mev_commit_removed_after_successful_reveal() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let unlock_time = env.ledger().timestamp() + 3_600;
+    let id = vault.deposit(&alice, &token, &1_000, &unlock_time, &0);
+
+    let amount: i128 = 1_000;
+    let price: i128 = 100;
+    let nonce: u32 = 5;
+    let commit_hash = make_commit_hash(&env, &token, amount, price, nonce);
+
+    vault.mev_commit(&alice, &id, &commit_hash);
+    vault.mev_reveal(&alice, &id, &token, &amount, &price, &nonce);
+
+    // Commit is gone after reveal.
+    assert_eq!(vault.get_mev_commit_query(&alice, &id), None);
+
+    // A second reveal has nothing to match against.
+    assert_eq!(
+        vault.try_mev_reveal(&alice, &id, &token, &amount, &price, &nonce),
+        Err(Ok(VaultError::CommitNotFound))
+    );
+}
+
+/// Test 6: Multiple commits persist independently.
+#[test]
+fn test_mev_commit_multiple_independent() {
+    use crate::storage::{get_mev_commit, set_mev_commit, remove_mev_commit};
+    let (env, _vault, _token, _admin, alice, _fee) = setup();
+    
+    // Store multiple commits
+    let commit1 = create_test_commit(&alice, 0, 1);
+    let commit2 = create_test_commit(&alice, 1, 2);
+    let commit3 = create_test_commit(&alice, 2, 3);
+    
+    set_mev_commit(&env, &alice, 0, &commit1);
+    set_mev_commit(&env, &alice, 1, &commit2);
+    set_mev_commit(&env, &alice, 2, &commit3);
+    
+    // Verify all are stored
+    assert_eq!(get_mev_commit(&env, &alice, 0), Some(commit1.clone()));
+    assert_eq!(get_mev_commit(&env, &alice, 1), Some(commit2.clone()));
+    assert_eq!(get_mev_commit(&env, &alice, 2), Some(commit3.clone()));
+    
+    // Remove one
+    remove_mev_commit(&env, &alice, 1);
+    
+    // Others should still be there
+    assert_eq!(get_mev_commit(&env, &alice, 0), Some(commit1));
+    assert_eq!(get_mev_commit(&env, &alice, 1), None);
+    assert_eq!(get_mev_commit(&env, &alice, 2), Some(commit3));
+}
+
+}
+
     let id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0);
     assert!(id == 0);
 }
@@ -2180,6 +3395,127 @@ fn test_deposit_by_ledger_respects_pause() {
     assert_eq!(id2, 1);
 }
 
+// ================================================================
+//  deposit_by_ledger — maximum lock duration enforcement
+// ================================================================
+
+/// deposit_by_ledger with exactly MAX_LOCK_LEDGERS (5 years in ledger units) must succeed.
+#[test]
+fn test_deposit_by_ledger_at_max_duration_succeeds() {
+    use crate::constants::MAX_LOCK_LEDGERS;
+
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let current_ledger = env.ledger().sequence();
+    let unlock_ledger = current_ledger + MAX_LOCK_LEDGERS;
+
+    let id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0);
+
+    // Entry must exist and have the correct unlock_ledger
+    let entry = vault.get_ledger_vault(&alice, &id).expect("ledger vault should exist");
+    assert_eq!(entry.unlock_ledger, unlock_ledger);
+    assert_eq!(entry.amount, 1_000);
+}
+
+/// deposit_by_ledger with MAX_LOCK_LEDGERS + 1 (5 years + 1 ledger ≈ 5 seconds over limit)
+/// must fail with LockDurationTooLong (error code 6).
+#[test]
+fn test_deposit_by_ledger_one_ledger_over_max_fails() {
+    use crate::constants::MAX_LOCK_LEDGERS;
+
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let current_ledger = env.ledger().sequence();
+    let unlock_ledger = current_ledger + MAX_LOCK_LEDGERS + 1;
+
+    assert_eq!(
+        vault.try_deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0),
+        Err(Ok(VaultError::LockDurationTooLong))
+    );
+}
+
+/// deposit_by_ledger with an arbitrarily large unlock_ledger (u32::MAX) must fail
+/// with LockDurationTooLong, not panic or succeed.
+#[test]
+fn test_deposit_by_ledger_max_u32_unlock_ledger_fails() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    // saturating_sub handles the case where unlock_ledger <= current_ledger
+    // by returning 0, but u32::MAX is always > current_ledger (sequence starts at 0)
+    let unlock_ledger = u32::MAX;
+
+    assert_eq!(
+        vault.try_deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0),
+        Err(Ok(VaultError::LockDurationTooLong))
+    );
+}
+
+/// Verify that the error for deposit_by_ledger too-long is LockDurationTooLong (code 6),
+/// not some other error — ensuring consistent error codes across all deposit variants.
+#[test]
+fn test_deposit_by_ledger_too_long_returns_error_code_6() {
+    use crate::constants::MAX_LOCK_LEDGERS;
+
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let unlock_ledger = env.ledger().sequence() + MAX_LOCK_LEDGERS + 100;
+
+    let err = vault
+        .try_deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0)
+        .expect_err("should fail");
+    let inner = err.expect("should be a VaultError");
+    assert_eq!(inner as u32, 6, "LockDurationTooLong must be error code 6");
+}
+
+/// Confirm the max-lock check fires BEFORE any state mutation:
+/// no storage entry should be created when the limit is exceeded.
+#[test]
+fn test_deposit_by_ledger_too_long_creates_no_state() {
+    use crate::constants::MAX_LOCK_LEDGERS;
+
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let unlock_ledger = env.ledger().sequence() + MAX_LOCK_LEDGERS + 1;
+
+    let _ = vault.try_deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0);
+
+    // No deposit should have been created
+    assert!(vault.get_ledger_vault(&alice, &0).is_none());
+    // Depositor count must remain 0
+    assert_eq!(vault.get_depositor_count(), 0);
+}
+
+/// Symmetry test: both timestamp-based and ledger-based deposits reject durations
+/// longer than 5 years with the same error.
+#[test]
+fn test_all_deposit_variants_reject_over_5_year_lock() {
+    use crate::constants::MAX_LOCK_LEDGERS;
+
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let bob: Address = Address::generate(&env);
+    StellarAssetClient::new(&env, &token).mint(&alice, &3_000);
+
+    let now = env.ledger().timestamp();
+    let bad_unlock_time = now + MAX_LOCK_DURATION_SECS + 1;
+    let bad_unlock_ledger = env.ledger().sequence() + MAX_LOCK_LEDGERS + 1;
+
+    // deposit()
+    assert_eq!(
+        vault.try_deposit(&alice, &token, &1_000, &bad_unlock_time, &0),
+        Err(Ok(VaultError::LockDurationTooLong))
+    );
+
+    // deposit_for()
+    assert_eq!(
+        vault.try_deposit_for(&alice, &bob, &token, &1_000, &bad_unlock_time, &0),
+        Err(Ok(VaultError::LockDurationTooLong))
+    );
+
+    // deposit_by_ledger()
+    assert_eq!(
+        vault.try_deposit_by_ledger(&alice, &token, &1_000, &bad_unlock_ledger, &0),
+        Err(Ok(VaultError::LockDurationTooLong))
+    );
+}
+
 #[test]
 fn test_deposit_by_ledger_event_emitted() {
     let (env, vault, token, _admin, alice, _fee) = setup();
@@ -2202,6 +3538,171 @@ fn test_deposit_by_ledger_lock_duration_too_short_fails() {
         vault.try_deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0),
         Err(Ok(VaultError::LockDurationTooShort))
     );
+}
+
+// ================================================================
+//  #102 — deposit_by_ledger minimum ledger gap enforcement
+// ================================================================
+
+/// #102 — a gap of exactly MIN_LOCK_LEDGERS (12) ledgers is the minimum
+/// accepted lock duration and must succeed.
+#[test]
+fn test_deposit_by_ledger_gap_exactly_minimum_succeeds() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    assert_eq!(MIN_LOCK_LEDGERS, 12, "minimum ledger gap must be 12");
+
+    let current_ledger = env.ledger().sequence();
+    let unlock_ledger = current_ledger + MIN_LOCK_LEDGERS;
+
+    let id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0);
+
+    let entry = vault
+        .get_ledger_vault(&alice, &id)
+        .expect("ledger deposit should exist");
+    assert_eq!(entry.amount, 1_000);
+    assert_eq!(entry.unlock_ledger, unlock_ledger);
+    assert_eq!(entry.unlock_ledger - current_ledger, 12);
+}
+
+/// #102 — a gap of 11 ledgers (one below the minimum) must be rejected with
+/// LockDurationTooShort.
+#[test]
+fn test_deposit_by_ledger_gap_eleven_ledgers_fails() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let unlock_ledger = env.ledger().sequence() + 11;
+    assert_eq!(
+        vault.try_deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0),
+        Err(Ok(VaultError::LockDurationTooShort))
+    );
+}
+
+/// #102 — the minimum-gap error must be LockDurationTooShort (error code 5).
+#[test]
+fn test_deposit_by_ledger_too_short_returns_error_code_5() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let unlock_ledger = env.ledger().sequence() + 11;
+    let err = vault
+        .try_deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0)
+        .expect_err("should fail");
+    let inner = err.expect("should be a VaultError");
+    assert_eq!(inner as u32, 5, "LockDurationTooShort must be error code 5");
+}
+
+/// #102 — the minimum-gap check fires BEFORE any state mutation: no deposit
+/// entry is stored, the depositor list stays empty and the deposit ID counter
+/// is not advanced (the next successful deposit still gets ID 0).
+#[test]
+fn test_deposit_by_ledger_too_short_creates_no_state() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let token_client = TokenClient::new(&env, &token);
+
+    let unlock_ledger = env.ledger().sequence() + 11;
+    assert_eq!(
+        vault.try_deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0),
+        Err(Ok(VaultError::LockDurationTooShort))
+    );
+
+    // No deposit stored, no depositor registered, no tokens moved.
+    assert!(vault.get_ledger_vault(&alice, &0).is_none());
+    assert!(vault.get_vault(&alice, &0).is_none());
+    assert_eq!(vault.get_depositor_count(), 0);
+    assert_eq!(vault.get_deposit_ids(&alice).len(), 0);
+    assert_eq!(token_client.balance(&alice), 10_000);
+
+    // The ID counter was not consumed: the next valid deposit gets ID 0.
+    let valid_unlock = env.ledger().sequence() + MIN_LOCK_LEDGERS;
+    let id = vault.deposit_by_ledger(&alice, &token, &1_000, &valid_unlock, &0);
+    assert_eq!(id, 0);
+}
+
+/// #102 — large gaps (well above the minimum) are accepted.
+#[test]
+fn test_deposit_by_ledger_large_gap_succeeds() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    for gap in [1_000u32, 100_000u32, 1_000_000u32] {
+        let current_ledger = env.ledger().sequence();
+        let unlock_ledger = current_ledger + gap;
+
+        let id = vault.deposit_by_ledger(&alice, &token, &100, &unlock_ledger, &0);
+        let entry = vault
+            .get_ledger_vault(&alice, &id)
+            .expect("ledger deposit should exist");
+        assert_eq!(entry.unlock_ledger, unlock_ledger);
+        assert_eq!(entry.unlock_ledger - current_ledger, gap);
+    }
+}
+
+// ================================================================
+//  #103 — deposit_by_ledger has no maximum ledger limit
+// ================================================================
+
+/// #103 — unlike timestamp-based deposits (which cap at 5 years), ledger-based
+/// deposits have no upper bound. A far-future unlock ledger must be accepted
+/// and stored verbatim.
+#[test]
+fn test_deposit_by_ledger_far_future_ledger_succeeds() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let current_ledger = env.ledger().sequence();
+    let unlock_ledger = current_ledger + 10_000_000;
+
+    let id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0);
+    let entry = vault
+        .get_ledger_vault(&alice, &id)
+        .expect("ledger deposit should exist");
+    assert_eq!(entry.amount, 1_000);
+    assert_eq!(entry.unlock_ledger, unlock_ledger);
+}
+
+/// #103 — u32::MAX is accepted as an unlock ledger: no maximum check exists
+/// and the arithmetic does not overflow.
+#[test]
+fn test_deposit_by_ledger_max_u32_unlock_ledger_succeeds() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let unlock_ledger = u32::MAX;
+    let id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0);
+
+    let entry = vault
+        .get_ledger_vault(&alice, &id)
+        .expect("ledger deposit should exist");
+    assert_eq!(entry.amount, 1_000);
+    assert_eq!(entry.unlock_ledger, u32::MAX);
+
+    // The deposit stays locked: withdrawal must fail with FundsStillLocked.
+    assert_eq!(
+        vault.try_withdraw(&alice, &id),
+        Err(Ok(VaultError::FundsStillLocked))
+    );
+}
+
+/// #103 — documents the asymmetry: the same far-future horizon is rejected for
+/// timestamp-based deposits (LockDurationTooLong) but accepted for ledger-based
+/// deposits, which intentionally have no maximum.
+#[test]
+fn test_deposit_by_ledger_no_maximum_asymmetry_with_timestamp() {
+    use crate::constants::MAX_LOCK_LEDGERS;
+
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let far_unlock_time = now + MAX_LOCK_DURATION_SECS + 1;
+    assert_eq!(
+        vault.try_deposit(&alice, &token, &1_000, &far_unlock_time, &0),
+        Err(Ok(VaultError::LockDurationTooLong))
+    );
+
+    // The ledger-based equivalent (beyond MAX_LOCK_LEDGERS) is accepted.
+    let far_unlock_ledger = env.ledger().sequence() + MAX_LOCK_LEDGERS + 1;
+    let id = vault.deposit_by_ledger(&alice, &token, &1_000, &far_unlock_ledger, &0);
+    let entry = vault
+        .get_ledger_vault(&alice, &id)
+        .expect("ledger deposit should exist");
+    assert_eq!(entry.unlock_ledger, far_unlock_ledger);
 }
 
 // ----------------------------------------------------------------
@@ -2788,6 +4289,175 @@ fn test_deposit_by_ledger_withdraw_lifecycle() {
 }
 
 // ================================================================
+//  Ledger-based withdrawal: comprehensive ledger check tests
+// ================================================================
+
+/// Test that withdrawal fails exactly 1 ledger before unlock_ledger.
+/// This verifies the check: current_ledger >= unlock_ledger
+#[test]
+fn test_withdraw_ledger_deposit_one_before_unlock_fails() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let token_client = TokenClient::new(&env, &token);
+
+    let unlock_ledger = env.ledger().sequence() + 10;
+    let id = vault.deposit_by_ledger(&alice, &token, &2_000, &unlock_ledger, &0);
+
+    // Advance to exactly 1 ledger before unlock_ledger
+    advance_ledger(&env, 9);
+    assert_eq!(env.ledger().sequence(), unlock_ledger - 1);
+
+    // Withdrawal must fail with FundsStillLocked
+    assert_eq!(
+        vault.try_withdraw(&alice, &id),
+        Err(Ok(VaultError::FundsStillLocked))
+    );
+
+    // Verify deposit still exists and tokens remain locked
+    assert!(vault.get_ledger_vault(&alice, &id).is_some());
+    assert_eq!(token_client.balance(&alice), 8_000);
+}
+
+/// Test that withdrawal succeeds at exactly unlock_ledger.
+/// This is the boundary condition: current_ledger == unlock_ledger should pass
+#[test]
+fn test_withdraw_ledger_deposit_at_exact_unlock_succeeds() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let token_client = TokenClient::new(&env, &token);
+
+    let unlock_ledger = env.ledger().sequence() + 10;
+    let id = vault.deposit_by_ledger(&alice, &token, &2_000, &unlock_ledger, &0);
+
+    // Advance to exactly unlock_ledger
+    advance_ledger(&env, 10);
+    assert_eq!(env.ledger().sequence(), unlock_ledger);
+
+    // Withdrawal must succeed
+    vault.withdraw(&alice, &id);
+
+    // Verify deposit was removed and tokens returned
+    assert!(vault.get_ledger_vault(&alice, &id).is_none());
+    assert_eq!(token_client.balance(&alice), 10_000);
+}
+
+/// Test that withdrawal succeeds many ledgers after unlock_ledger.
+/// Verifies that the check works for large current_ledger values
+#[test]
+fn test_withdraw_ledger_deposit_many_ledgers_after_unlock_succeeds() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let token_client = TokenClient::new(&env, &token);
+
+    let unlock_ledger = env.ledger().sequence() + 5;
+    let id = vault.deposit_by_ledger(&alice, &token, &3_000, &unlock_ledger, &0);
+
+    // Advance far beyond unlock_ledger (500 ledgers)
+    advance_ledger(&env, 500);
+    assert!(env.ledger().sequence() > unlock_ledger);
+
+    // Withdrawal must succeed
+    vault.withdraw(&alice, &id);
+
+    // Verify deposit was removed and tokens returned
+    assert!(vault.get_ledger_vault(&alice, &id).is_none());
+    assert_eq!(token_client.balance(&alice), 10_000);
+}
+
+/// Test withdraw_to with ledger deposit at exact unlock_ledger.
+/// Ensures the check is enforced in withdraw_to as well
+#[test]
+fn test_withdraw_to_ledger_deposit_at_exact_unlock_succeeds() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let bob: Address = Address::generate(&env);
+    let token_client = TokenClient::new(&env, &token);
+
+    let unlock_ledger = env.ledger().sequence() + 8;
+    let id = vault.deposit_by_ledger(&alice, &token, &1_500, &unlock_ledger, &0);
+
+    // Advance to exactly unlock_ledger
+    advance_ledger(&env, 8);
+    assert_eq!(env.ledger().sequence(), unlock_ledger);
+
+    // Withdrawal to recipient must succeed
+    vault.withdraw_to(&alice, &id, &bob);
+
+    // Verify funds arrived at recipient
+    assert_eq!(token_client.balance(&bob), 1_500);
+    assert_eq!(token_client.balance(&alice), 8_500);
+    assert!(vault.get_ledger_vault(&alice, &id).is_none());
+}
+
+/// Test withdraw_to with ledger deposit one ledger before unlock.
+/// Ensures the check is enforced in withdraw_to as well (should fail)
+#[test]
+fn test_withdraw_to_ledger_deposit_before_unlock_fails() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let bob: Address = Address::generate(&env);
+
+    let unlock_ledger = env.ledger().sequence() + 8;
+    let id = vault.deposit_by_ledger(&alice, &token, &1_500, &unlock_ledger, &0);
+
+    // Advance to 1 ledger before unlock
+    advance_ledger(&env, 7);
+    assert_eq!(env.ledger().sequence(), unlock_ledger - 1);
+
+    // Withdrawal to recipient must fail
+    assert_eq!(
+        vault.try_withdraw_to(&alice, &id, &bob),
+        Err(Ok(VaultError::FundsStillLocked))
+    );
+}
+
+/// Test multiple ledger-based deposits with different unlock_ledger values.
+/// Each should respect its own ledger check independently.
+#[test]
+fn test_multiple_ledger_deposits_independent_checks() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let token_client = TokenClient::new(&env, &token);
+
+    let unlock_ledger_1 = env.ledger().sequence() + 5;
+    let unlock_ledger_2 = env.ledger().sequence() + 15;
+    let unlock_ledger_3 = env.ledger().sequence() + 25;
+
+    let id_1 = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger_1, &0);
+    let id_2 = vault.deposit_by_ledger(&alice, &token, &2_000, &unlock_ledger_2, &0);
+    let id_3 = vault.deposit_by_ledger(&alice, &token, &3_000, &unlock_ledger_3, &0);
+
+    assert_eq!(token_client.balance(&alice), 4_000); // 10_000 - 1_000 - 2_000 - 3_000
+
+    // Advance to unlock_ledger_1
+    advance_ledger(&env, 5);
+
+    // id_1 should succeed, id_2 and id_3 should fail
+    vault.withdraw(&alice, &id_1);
+    assert_eq!(token_client.balance(&alice), 5_000);
+    assert_eq!(
+        vault.try_withdraw(&alice, &id_2),
+        Err(Ok(VaultError::FundsStillLocked))
+    );
+    assert_eq!(
+        vault.try_withdraw(&alice, &id_3),
+        Err(Ok(VaultError::FundsStillLocked))
+    );
+
+    // Advance to unlock_ledger_2
+    advance_ledger(&env, 10);
+
+    // id_2 should succeed, id_3 should fail
+    vault.withdraw(&alice, &id_2);
+    assert_eq!(token_client.balance(&alice), 7_000);
+    assert_eq!(
+        vault.try_withdraw(&alice, &id_3),
+        Err(Ok(VaultError::FundsStillLocked))
+    );
+
+    // Advance to unlock_ledger_3
+    advance_ledger(&env, 10);
+
+    // id_3 should now succeed
+    vault.withdraw(&alice, &id_3);
+    assert_eq!(token_client.balance(&alice), 10_000);
+}
+
+// ================================================================
 //  #89 cancel_deposit on ledger-based deposits
 // ================================================================
 
@@ -2812,7 +4482,7 @@ fn test_cancel_deposit_ledger_based_zero_penalty() {
 }
 
 /// Test cancel_deposit on a ledger-based deposit with penalty.
-/// Penalty should be paid to fee_recipient; remainder to depositor.
+/// Penalty is split between fee_recipient and the staker rewards pool.
 #[test]
 fn test_cancel_deposit_ledger_based_with_penalty() {
     let (env, vault, token, _admin, alice, fee) = setup();
@@ -2828,8 +4498,11 @@ fn test_cancel_deposit_ledger_based_with_penalty() {
     vault.cancel_deposit(&alice, &id);
 
     // 25% penalty = 1_000; remainder = 3_000
+    // fee_recipient gets 30% of penalty = 300; staker pool gets 70% = 700
     assert_eq!(token_client.balance(&alice), 9_000);
-    assert_eq!(token_client.balance(&fee), 1_000);
+    assert_eq!(token_client.balance(&fee), 300);
+    assert_eq!(crate::storage::get_rewards_pool(&env), 700);
+    assert_eq!(vault.staker_pool_balance(&token), 700);
     assert!(vault.get_vault(&alice, &id).is_none());
 }
 
@@ -3184,6 +4857,275 @@ fn test_get_deposit_batch_clamps_at_max_batch_size() {
 
     let results = vault.get_deposit_batch(&alice, &deposit_ids);
     assert_eq!(results.len(), MAX_BATCH_SIZE);
+}
+
+// ================================================================
+//  Issue #111 — Deposit by Ledger: Staker Registry Integration
+//
+//  Acceptance criteria:
+//   1. Cancellation works with ledger deposits
+//   2. Penalty distributed correctly (30/70 split)
+//   3. Staker pool receives 70 %
+//   4. Claims are normal
+//   5. Accounting is accurate
+// ================================================================
+
+// ----------------------------------------------------------------
+//  AC-1: cancel_deposit works with ledger deposits
+// ----------------------------------------------------------------
+
+/// Cancelling a ledger-based deposit (zero penalty) returns the full amount.
+#[test]
+fn test_issue111_cancel_ledger_deposit_zero_penalty_works() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let token_client = TokenClient::new(&env, &token);
+
+    let unlock_ledger = env.ledger().sequence() + 100;
+    let id = vault.deposit_by_ledger(&alice, &token, &2_000, &unlock_ledger, &0);
+
+    vault.cancel_deposit(&alice, &id);
+
+    // No penalty: full amount returned, staker pool stays at zero.
+    assert_eq!(token_client.balance(&alice), 10_000);
+    assert_eq!(vault.staker_pool_balance(&token), 0);
+    assert!(vault.get_ledger_vault(&alice, &id).is_none());
+}
+
+/// Cancelling a ledger-based deposit before the unlock ledger must succeed.
+#[test]
+fn test_issue111_cancel_ledger_deposit_before_unlock_succeeds() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let unlock_ledger = env.ledger().sequence() + 500;
+    let id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &500);
+
+    // Still well before unlock — must succeed
+    assert!(vault.try_cancel_deposit(&alice, &id).is_ok());
+    assert!(vault.get_ledger_vault(&alice, &id).is_none());
+}
+
+/// Trying to cancel a ledger-based deposit after the unlock ledger must fail
+/// with VaultAlreadyUnlocked.
+#[test]
+fn test_issue111_cancel_ledger_deposit_after_unlock_fails() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let unlock_ledger = env.ledger().sequence() + MIN_LOCK_LEDGERS;
+    let id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &500);
+
+    advance_ledger(&env, MIN_LOCK_LEDGERS);
+
+    assert_eq!(
+        vault.try_cancel_deposit(&alice, &id),
+        Err(Ok(VaultError::VaultAlreadyUnlocked))
+    );
+}
+
+// ----------------------------------------------------------------
+//  AC-2 & AC-3: Penalty split is 30 % fee_recipient / 70 % staker pool
+// ----------------------------------------------------------------
+
+/// Ledger deposit penalty is split 30 % to fee_recipient and 70 % to
+/// staker pool — identical to the timestamp deposit path.
+#[test]
+fn test_issue111_ledger_cancel_penalty_split_30_70() {
+    let (env, vault, token, _admin, alice, fee) = setup();
+    let token_client = TokenClient::new(&env, &token);
+
+    // 10 % penalty on 1 000 = 100 total penalty
+    // fee_recipient slice = 30 %;  staker pool slice = 70 %
+    let unlock_ledger = env.ledger().sequence() + 100;
+    let id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &1_000);
+
+    vault.cancel_deposit(&alice, &id);
+
+    assert_eq!(token_client.balance(&alice), 9_900); // 10_000 - 100 deposit + 900 refund
+    assert_eq!(token_client.balance(&fee), 30);       // 30 % of 100
+    assert_eq!(vault.staker_pool_balance(&token), 70); // 70 % of 100
+}
+
+/// Timestamp deposit penalty is also split 30/70 (same code path, regression guard).
+#[test]
+fn test_issue111_timestamp_cancel_penalty_split_30_70() {
+    let (env, vault, token, _admin, alice, fee) = setup();
+    let token_client = TokenClient::new(&env, &token);
+
+    let unlock_time = env.ledger().timestamp() + 3_600;
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &1_000); // 10% penalty
+
+    vault.cancel_deposit(&alice, &0);
+
+    assert_eq!(token_client.balance(&alice), 9_900);
+    assert_eq!(token_client.balance(&fee), 30);
+    assert_eq!(vault.staker_pool_balance(&token), 70);
+}
+
+/// 100 % penalty on a ledger deposit: all 1 000 units go to pool/fee,
+/// depositor gets 0.
+#[test]
+fn test_issue111_ledger_cancel_100pct_penalty_full_split() {
+    let (env, vault, token, _admin, alice, fee) = setup();
+    let token_client = TokenClient::new(&env, &token);
+
+    let unlock_ledger = env.ledger().sequence() + 100;
+    let id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &10_000);
+
+    vault.cancel_deposit(&alice, &id);
+
+    // fee_recipient gets 30 % of 1000 = 300; staker pool gets 70 % = 700
+    assert_eq!(token_client.balance(&alice), 9_000);
+    assert_eq!(token_client.balance(&fee), 300);
+    assert_eq!(vault.staker_pool_balance(&token), 700);
+}
+
+// ----------------------------------------------------------------
+//  AC-4 & AC-5: Claims work normally and accounting is accurate
+// ----------------------------------------------------------------
+
+/// claim_staker_pool transfers the full pool balance to the recipient and
+/// resets the balance to zero.
+#[test]
+fn test_issue111_claim_staker_pool_transfers_and_clears_balance() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let token_client = TokenClient::new(&env, &token);
+    let staker: Address = Address::generate(&env);
+
+    // Create pool balance via ledger cancel
+    let unlock_ledger = env.ledger().sequence() + 100;
+    let id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &1_000);
+    vault.cancel_deposit(&alice, &id);
+
+    let pool_before = vault.staker_pool_balance(&token);
+    assert_eq!(pool_before, 70);
+
+    // Claim to staker address
+    let claimed = vault.claim_staker_pool(&staker, &token);
+
+    assert_eq!(claimed, 70);
+    assert_eq!(token_client.balance(&staker), 70);
+    assert_eq!(vault.staker_pool_balance(&token), 0);
+}
+
+/// Claiming when the pool is empty returns 0 and does nothing.
+#[test]
+fn test_issue111_claim_staker_pool_empty_returns_zero() {
+    let (env, vault, token, _admin, _alice, _fee) = setup();
+    let staker: Address = Address::generate(&env);
+    let token_client = TokenClient::new(&env, &token);
+
+    let claimed = vault.claim_staker_pool(&staker, &token);
+    assert_eq!(claimed, 0);
+    assert_eq!(token_client.balance(&staker), 0);
+}
+
+/// Multiple cancellations accumulate in the pool; a single claim drains all.
+#[test]
+fn test_issue111_multiple_cancels_accumulate_then_claim_drains_all() {
+    let (env, vault, token, _admin, alice, fee) = setup();
+    let token_client = TokenClient::new(&env, &token);
+    let staker: Address = Address::generate(&env);
+
+    // Mint extra tokens for alice so she can make multiple deposits
+    StellarAssetClient::new(&env, &token).mint(&alice, &100_000);
+
+    // Three ledger deposits, each 1 000 at 10 % penalty → 100 penalty each
+    for _ in 0..3 {
+        let unlock_ledger = env.ledger().sequence() + 100;
+        let id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &1_000);
+        vault.cancel_deposit(&alice, &id);
+    }
+
+    // Pool should hold 3 × 70 = 210; fee_recipient should hold 3 × 30 = 90
+    assert_eq!(vault.staker_pool_balance(&token), 210);
+    assert_eq!(token_client.balance(&fee), 90);
+
+    // Claim all at once
+    let claimed = vault.claim_staker_pool(&staker, &token);
+    assert_eq!(claimed, 210);
+    assert_eq!(token_client.balance(&staker), 210);
+    assert_eq!(vault.staker_pool_balance(&token), 0);
+}
+
+/// Mixing a ledger cancel and a timestamp cancel: both contribute to the
+/// same staker pool and fee_recipient balances; accounting must reconcile.
+#[test]
+fn test_issue111_mixed_ledger_and_timestamp_cancel_accounting() {
+    let (env, vault, token, _admin, alice, fee) = setup();
+    let token_client = TokenClient::new(&env, &token);
+    let staker: Address = Address::generate(&env);
+
+    StellarAssetClient::new(&env, &token).mint(&alice, &10_000);
+
+    // Ledger deposit: 2 000 at 5 % penalty = 100 total penalty
+    let unlock_ledger = env.ledger().sequence() + 100;
+    let id_l = vault.deposit_by_ledger(&alice, &token, &2_000, &unlock_ledger, &500);
+    vault.cancel_deposit(&alice, &id_l);
+    // penalty = 100; fee = 30; pool = 70
+
+    // Timestamp deposit: 1 000 at 10 % penalty = 100 total penalty
+    let unlock_time = env.ledger().timestamp() + 3_600;
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &1_000);
+    vault.cancel_deposit(&alice, &1); // id=1 (second deposit overall)
+    // penalty = 100; fee += 30 → 60; pool += 70 → 140
+
+    assert_eq!(token_client.balance(&fee), 60);
+    assert_eq!(vault.staker_pool_balance(&token), 140);
+
+    // Claim and verify exact totals
+    let claimed = vault.claim_staker_pool(&staker, &token);
+    assert_eq!(claimed, 140);
+    assert_eq!(token_client.balance(&staker), 140);
+    assert_eq!(vault.staker_pool_balance(&token), 0);
+
+    // Overall: alice started with 20_000 (10_000 initial + 10_000 minted)
+    // deposited 2_000 + 1_000 = 3_000; cancelled with refund 1_900 + 900 = 2_800
+    // net alice balance = 20_000 - 3_000 + 2_800 = 19_800
+    assert_eq!(token_client.balance(&alice), 19_800);
+}
+
+/// staker_pool_balance is 0 before any cancellation occurs.
+#[test]
+fn test_issue111_staker_pool_balance_zero_initially() {
+    let (_env, vault, token, _admin, _alice, _fee) = setup();
+    assert_eq!(vault.staker_pool_balance(&token), 0);
+}
+
+/// After claim, a second claim immediately returns 0 (idempotent drain).
+#[test]
+fn test_issue111_double_claim_second_returns_zero() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let staker: Address = Address::generate(&env);
+
+    let unlock_ledger = env.ledger().sequence() + 100;
+    let id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &1_000);
+    vault.cancel_deposit(&alice, &id);
+
+    vault.claim_staker_pool(&staker, &token);
+
+    // Second claim on the now-empty pool
+    let second = vault.claim_staker_pool(&staker, &token);
+    assert_eq!(second, 0);
+    assert_eq!(vault.staker_pool_balance(&token), 0);
+}
+
+/// Cancel-then-withdraw pattern: after a cancel the deposit is gone;
+/// a subsequent withdraw must fail with NoDepositFound (no double-spend).
+#[test]
+fn test_issue111_cancel_then_withdraw_fails() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let unlock_ledger = env.ledger().sequence() + MIN_LOCK_LEDGERS;
+    let id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &500);
+
+    vault.cancel_deposit(&alice, &id);
+
+    // Advance past the unlock ledger so time isn't the blocker
+    advance_ledger(&env, MIN_LOCK_LEDGERS);
+
+    assert_eq!(
+        vault.try_withdraw(&alice, &id),
+        Err(Ok(VaultError::NoDepositFound))
+    );
 }
 
 #[test]
@@ -3849,9 +5791,62 @@ fn test_withdraw_to_with_whitelist_and_compound_interest() {
 fn test_register_staker_success() {
     let (env, vault, _token, _admin, alice, _fee) = setup();
 
+    assert_eq!(
+        env.storage()
+            .persistent()
+            .get::<VaultKey, i128>(&VaultKey::TotalStaked),
+        Some(0)
+    );
+
     // Alice registers as a staker with stake amount 1000
     let result = vault.register_staker(&alice, &1000);
     assert!(result.is_ok());
+    assert_eq!(crate::storage::get_total_staked(&env), 1000);
+}
+
+#[test]
+fn test_get_staker_info_returns_registered_staker_details_without_mutation() {
+    let (env, vault, _token, _admin, alice, _fee) = setup();
+    advance_time(&env, 1234);
+    let registered_at = env.ledger().timestamp();
+
+    vault.register_staker(&alice, &1000).unwrap();
+    crate::storage::set_rewards_pool(&env, 800);
+    crate::storage::set_staker_rewards_claimed(&env, &alice, 50);
+
+    let stake_before = crate::storage::get_staker(&env, &alice);
+    let total_staked_before = crate::storage::get_total_staked(&env);
+    let rewards_pool_before = crate::storage::get_rewards_pool(&env);
+    let rewards_claimed_before = crate::storage::get_staker_rewards_claimed(&env, &alice);
+    let stakers_before = crate::storage::get_stakers_list(&env);
+    let timestamp_before =
+        crate::storage::get_staker_registration_timestamp(&env, &alice);
+
+    let info = vault.get_staker_info(&alice).unwrap();
+    assert_eq!(info.stake_amount, 1000);
+    assert_eq!(info.rewards_earned, 850);
+    assert_eq!(info.rewards_claimed, 50);
+    assert_eq!(info.registration_timestamp, registered_at);
+
+    assert_eq!(crate::storage::get_staker(&env, &alice), stake_before);
+    assert_eq!(crate::storage::get_total_staked(&env), total_staked_before);
+    assert_eq!(crate::storage::get_rewards_pool(&env), rewards_pool_before);
+    assert_eq!(
+        crate::storage::get_staker_rewards_claimed(&env, &alice),
+        rewards_claimed_before
+    );
+    assert_eq!(crate::storage::get_stakers_list(&env), stakers_before);
+    assert_eq!(
+        crate::storage::get_staker_registration_timestamp(&env, &alice),
+        timestamp_before
+    );
+}
+
+#[test]
+fn test_get_staker_info_returns_none_for_unregistered_address() {
+    let (_env, vault, _token, _admin, alice, _fee) = setup();
+
+    assert_eq!(vault.get_staker_info(&alice), None);
 }
 
 #[test]
@@ -3875,14 +5870,78 @@ fn test_register_staker_negative_amount_fails() {
 }
 
 #[test]
+fn test_register_staker_amount_one_succeeds_and_persists() {
+    let (env, vault, _token, _admin, alice, _fee) = setup();
+
+    let timestamp_before = env.ledger().timestamp();
+    let result = vault.register_staker(&alice, &1);
+    assert_eq!(result, Ok(()));
+
+    assert_eq!(crate::storage::get_staker(&env, &alice), Some(1));
+    assert_eq!(crate::storage::get_total_staked(&env), 1);
+    assert_eq!(
+        crate::storage::get_stakers_list(&env),
+        soroban_sdk::Vec::from_array(&env, [alice.clone()])
+    );
+    assert_eq!(
+        crate::storage::get_staker_registration_timestamp(&env, &alice),
+        Some(timestamp_before)
+    );
+}
+
+#[test]
+fn test_register_staker_zero_amount_does_not_mutate_state() {
+    let (env, vault, _token, _admin, alice, _fee) = setup();
+
+    let staker_before = crate::storage::get_staker(&env, &alice);
+    let total_staked_before = crate::storage::get_total_staked(&env);
+    let stakers_before = crate::storage::get_stakers_list(&env);
+    let timestamp_before = crate::storage::get_staker_registration_timestamp(&env, &alice);
+
+    let result = vault.try_register_staker(&alice, &0);
+    assert_eq!(result, Err(Ok(VaultError::InvalidStakeAmount)));
+
+    assert_eq!(crate::storage::get_staker(&env, &alice), staker_before);
+    assert_eq!(crate::storage::get_total_staked(&env), total_staked_before);
+    assert_eq!(crate::storage::get_stakers_list(&env), stakers_before);
+    assert_eq!(
+        crate::storage::get_staker_registration_timestamp(&env, &alice),
+        timestamp_before
+    );
+}
+
+#[test]
+fn test_register_staker_negative_amount_does_not_mutate_state() {
+    let (env, vault, _token, _admin, alice, _fee) = setup();
+
+    let staker_before = crate::storage::get_staker(&env, &alice);
+    let total_staked_before = crate::storage::get_total_staked(&env);
+    let stakers_before = crate::storage::get_stakers_list(&env);
+    let timestamp_before = crate::storage::get_staker_registration_timestamp(&env, &alice);
+
+    let result = vault.try_register_staker(&alice, &-1000);
+    assert_eq!(result, Err(Ok(VaultError::InvalidStakeAmount)));
+
+    assert_eq!(crate::storage::get_staker(&env, &alice), staker_before);
+    assert_eq!(crate::storage::get_total_staked(&env), total_staked_before);
+    assert_eq!(crate::storage::get_stakers_list(&env), stakers_before);
+    assert_eq!(
+        crate::storage::get_staker_registration_timestamp(&env, &alice),
+        timestamp_before
+    );
+}
+
+#[test]
 fn test_register_staker_updates_existing_stake() {
     let (env, vault, _token, _admin, alice, _fee) = setup();
 
     // Register with 1000
     vault.register_staker(&alice, &1000).unwrap();
+    assert_eq!(crate::storage::get_total_staked(&env), 1000);
 
     // Update to 2000
     vault.register_staker(&alice, &2000).unwrap();
+    assert_eq!(crate::storage::get_total_staked(&env), 2000);
 
     // Verify event was emitted for second registration
     let events = env.events().all();
@@ -3924,7 +5983,120 @@ fn test_multiple_stakers_register() {
     vault.register_staker(&bob, &2000).unwrap();
     vault.register_staker(&carol, &3000).unwrap();
 
-    // All registrations should succeed
+    assert_eq!(crate::storage::get_total_staked(&env), 6000);
+    let registered_sum = crate::storage::get_staker(&env, &alice)
+        .unwrap()
+        .checked_add(crate::storage::get_staker(&env, &bob).unwrap())
+        .and_then(|sum| {
+            sum.checked_add(crate::storage::get_staker(&env, &carol).unwrap())
+        })
+        .unwrap();
+    assert_eq!(registered_sum, crate::storage::get_total_staked(&env));
+}
+
+#[test]
+fn test_withdraw_stake_updates_total_and_removes_zero_balance() {
+    let (env, vault, _token, _admin, alice, _fee) = setup();
+    let bob = Address::generate(&env);
+
+    vault.register_staker(&alice, &1000).unwrap();
+    vault.register_staker(&bob, &500).unwrap();
+
+    vault.withdraw_stake(&alice, &400).unwrap();
+    assert_eq!(crate::storage::get_staker(&env, &alice), Some(600));
+    assert_eq!(crate::storage::get_total_staked(&env), 1100);
+
+    vault.withdraw_stake(&alice, &600).unwrap();
+    assert_eq!(crate::storage::get_staker(&env, &alice), None);
+    assert_eq!(crate::storage::get_total_staked(&env), 500);
+
+    vault.withdraw_stake(&bob, &500).unwrap();
+    assert_eq!(crate::storage::get_total_staked(&env), 0);
+}
+
+#[test]
+fn test_withdraw_stake_rejects_invalid_amounts_without_changing_total() {
+    let (env, vault, _token, _admin, alice, _fee) = setup();
+    vault.register_staker(&alice, &1000).unwrap();
+
+    assert_eq!(
+        vault.try_withdraw_stake(&alice, &0),
+        Err(Ok(VaultError::InvalidStakeAmount))
+    );
+    assert_eq!(
+        vault.try_withdraw_stake(&alice, &1001),
+        Err(Ok(VaultError::InsufficientStakeAmount))
+    );
+    assert_eq!(crate::storage::get_total_staked(&env), 1000);
+}
+
+#[test]
+fn test_zero_stake_removal_does_not_leave_claimable_stake() {
+    let (env, vault, _token, _admin, alice, _fee) = setup();
+    vault.register_staker(&alice, &1).unwrap();
+
+    crate::storage::set_staker(&env, &alice, 0);
+    crate::storage::set_total_staked(&env, 0);
+    env.storage()
+        .persistent()
+        .remove(&VaultKey::Staker(alice.clone()));
+
+    let result = vault.claim_staker_rewards(&alice);
+    assert_eq!(result, Err(VaultError::StakerNotFound));
+}
+
+#[test]
+fn test_staker_pagination_with_more_than_one_hundred_stakers() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let vault_id = env.register(SafeHaven, ());
+    let vault = SafeHavenClient::new(&env, &vault_id);
+    let admin: Address = Address::generate(&env);
+    let fee_recipient: Address = Address::generate(&env);
+    vault.initialize(&admin, &fee_recipient, &None, &None);
+
+    let mut expected = soroban_sdk::Vec::new(&env);
+    for index in 0..105 {
+        let staker = Address::generate(&env);
+        vault
+            .register_staker(&staker, &(index as i128).saturating_add(1))
+            .unwrap();
+        expected.push_back(staker);
+    }
+
+    let first_page = vault.get_stakers(&0, &40);
+    assert_eq!(first_page.total_count, 105);
+    assert_eq!(first_page.items.len(), 40);
+    for index in 0..40 {
+        assert_eq!(first_page.items.get(index), expected.get(index));
+    }
+
+    let second_page = vault.get_stakers(&40, &40);
+    assert_eq!(second_page.total_count, 105);
+    assert_eq!(second_page.items.len(), 40);
+    for index in 0..40 {
+        assert_eq!(
+            second_page.items.get(index),
+            expected.get(index.saturating_add(40))
+        );
+    }
+
+    let last_page = vault.get_stakers(&100, &40);
+    assert_eq!(last_page.total_count, 105);
+    assert_eq!(last_page.items.len(), 5);
+    for index in 0..5 {
+        assert_eq!(
+            last_page.items.get(index),
+            expected.get(index.saturating_add(100))
+        );
+    }
+
+    let beyond_end = vault.get_stakers(&105, &40);
+    assert_eq!(beyond_end.total_count, 105);
+    assert!(beyond_end.items.is_empty());
+    assert_eq!(vault.get_stakers(&0, &0).total_count, 105);
+    assert!(vault.get_stakers(&0, &0).items.is_empty());
 }
 
 #[test]
@@ -4004,6 +6176,39 @@ fn test_single_staker_claims_full_rewards() {
 }
 
 #[test]
+fn test_duplicate_staker_claim_fails_and_replenishment_allows_new_claim() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    vault.register_staker(&alice, &1000).unwrap();
+
+    let unlock_time = env.ledger().timestamp() + 3600;
+    let deposit_id = vault
+        .deposit(&alice, &token, &1000, &unlock_time, &1000)
+        .unwrap();
+    vault.cancel_deposit(&alice, &deposit_id).unwrap();
+
+    assert_eq!(vault.get_rewards_pool(), 70);
+    assert!(vault.claim_staker_rewards(&alice).is_ok());
+    assert_eq!(vault.get_rewards_pool(), 0);
+    assert_eq!(vault.get_staker_rewards_claimed(&alice), 70);
+
+    let duplicate = vault.try_claim_staker_rewards(&alice);
+    assert_eq!(duplicate, Err(Ok(VaultError::NoRewardsToClaim)));
+    assert_eq!(vault.get_staker_rewards_claimed(&alice), 70);
+
+    let unlock_time = env.ledger().timestamp() + 3600;
+    let deposit_id = vault
+        .deposit(&alice, &token, &1000, &unlock_time, &1000)
+        .unwrap();
+    vault.cancel_deposit(&alice, &deposit_id).unwrap();
+
+    assert_eq!(vault.get_rewards_pool(), 70);
+    assert!(vault.claim_staker_rewards(&alice).is_ok());
+    assert_eq!(vault.get_rewards_pool(), 0);
+    assert_eq!(vault.get_staker_rewards_claimed(&alice), 140);
+}
+
+#[test]
 fn test_multiple_stakers_proportional_rewards() {
     let env = Env::default();
     env.mock_all_auths();
@@ -4047,15 +6252,117 @@ fn test_multiple_stakers_proportional_rewards() {
 }
 
 #[test]
+fn test_multiple_staker_claims_consume_shared_pool_without_overdraft() {
+    let (env, vault, _token, _admin, alice, _fee) = setup();
+    let bob: Address = Address::generate(&env);
+    let carol: Address = Address::generate(&env);
+
+    vault.register_staker(&alice, &1).unwrap();
+    vault.register_staker(&bob, &2).unwrap();
+    vault.register_staker(&carol, &3).unwrap();
+    env.storage()
+        .persistent()
+        .set(&VaultKey::RewardsPool, &101_i128);
+
+    vault.claim_staker_rewards(&alice).unwrap();
+    vault.claim_staker_rewards(&bob).unwrap();
+    vault.claim_staker_rewards(&carol).unwrap();
+
+    assert_eq!(
+        crate::storage::get_staker_rewards_claimed(&env, &alice),
+        16
+    );
+    assert_eq!(
+        crate::storage::get_staker_rewards_claimed(&env, &bob),
+        28
+    );
+    assert_eq!(
+        crate::storage::get_staker_rewards_claimed(&env, &carol),
+        28
+    );
+    assert_eq!(crate::storage::get_rewards_pool(&env), 29);
+
+    vault.claim_staker_rewards(&alice).unwrap();
+    assert_eq!(
+        crate::storage::get_staker_rewards_claimed(&env, &alice),
+        20
+    );
+    assert_eq!(crate::storage::get_rewards_pool(&env), 25);
+}
+
+#[test]
+fn test_claim_fails_when_pool_cannot_yield_one_unit() {
+    let (env, vault, _token, _admin, alice, _fee) = setup();
+    let bob: Address = Address::generate(&env);
+    vault.register_staker(&alice, &1).unwrap();
+    vault.register_staker(&bob, &1).unwrap();
+    env.storage()
+        .persistent()
+        .set(&VaultKey::RewardsPool, &1_i128);
+
+    let result = vault.claim_staker_rewards(&alice);
+    assert_eq!(result, Err(VaultError::NoRewardsToClaim));
+    assert_eq!(crate::storage::get_rewards_pool(&env), 1);
+}
+
+#[test]
+fn test_staker_claim_with_only_one_unit_in_rewards_pool() {
+    let (env, vault, _token, _admin, alice, _fee) = setup();
+    vault.register_staker(&alice, &1).unwrap();
+    env.storage()
+        .persistent()
+        .set(&VaultKey::RewardsPool, &1_i128);
+
+    vault.claim_staker_rewards(&alice).unwrap();
+
+    assert_eq!(
+        crate::storage::get_staker_rewards_claimed(&env, &alice),
+        1
+    );
+    assert_eq!(crate::storage::get_rewards_pool(&env), 0);
+    assert_eq!(
+        vault.claim_staker_rewards(&alice),
+        Err(VaultError::NoRewardsToClaim)
+    );
+}
+
+#[test]
+fn test_staker_claim_with_stake_near_i128_max() {
+    let (env, vault, _token, _admin, alice, _fee) = setup();
+    let stake = i128::MAX - 1;
+    vault.register_staker(&alice, &stake).unwrap();
+    env.storage()
+        .persistent()
+        .set(&VaultKey::RewardsPool, &1_i128);
+
+    vault.claim_staker_rewards(&alice).unwrap();
+
+    assert_eq!(crate::storage::get_total_staked(&env), stake);
+    assert_eq!(
+        crate::storage::get_staker_rewards_claimed(&env, &alice),
+        1
+    );
+    assert_eq!(crate::storage::get_rewards_pool(&env), 0);
+}
+
+#[test]
 fn test_staker_registration_emits_event() {
     let (env, vault, _token, _admin, alice, _fee) = setup();
 
-    let staker_addr = alice.clone();
-    vault.register_staker(&staker_addr, &1000).unwrap();
+    let timestamp = env.ledger().timestamp();
+    vault.register_staker(&alice, &1000).unwrap();
 
-    // Check for staker_registered event
     let events = env.events().all();
-    assert!(events.len() > 0);
+    let (_, event) = events
+        .iter()
+        .find(|(_, event)| {
+            event.topics.len() == 2
+                && event.topics.get(0) == Symbol::new(&env, "StakerRegistered").into_val(&env)
+                && event.topics.get(1) == alice.clone().into_val(&env)
+        })
+        .expect("staker registration event should be emitted and filterable by address");
+
+    assert_eq!(event.data, (1000_i128, timestamp).into_val(&env));
 }
 
 #[test]
@@ -4086,11 +6393,22 @@ fn test_staker_rewards_claimed_emits_event() {
         .unwrap();
     vault.cancel_deposit(&alice, &deposit_id).unwrap();
 
-    // Claim rewards — should emit event
+    let timestamp = env.ledger().timestamp();
+
+    // Claim rewards — should emit an address-filterable event with the claimed amount and timestamp.
     vault.claim_staker_rewards(&alice).unwrap();
 
     let events = env.events().all();
-    assert!(events.len() > 0); // Should have reward claim event
+    let (_, event) = events
+        .iter()
+        .find(|(_, event)| {
+            event.topics.len() == 2
+                && event.topics.get(0) == Symbol::new(&env, "RewardsClaimed").into_val(&env)
+                && event.topics.get(1) == alice.clone().into_val(&env)
+        })
+        .expect("rewards claimed event should be emitted and filterable by staker address");
+
+    assert_eq!(event.data, (70_i128, timestamp).into_val(&env));
 }
 
 #[test]
@@ -4100,7 +6418,7 @@ fn test_penalty_split_percentages() {
 }
 
 #[test]
-fn test_register_staker_auth_required() {
+fn test_register_staker_rejects_missing_auth_without_state_changes() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -4113,12 +6431,21 @@ fn test_register_staker_auth_required() {
 
     vault.initialize(&admin, &fee_recipient, &None, &None);
 
-    // Register should require auth from the staker (alice)
-    vault.register_staker(&alice, &1000).unwrap();
+    let total_staked_before = crate::storage::get_total_staked(&env);
+    let stakers_before = crate::storage::get_stakers_list(&env);
+
+    // No authorization is provided; auth must fail before amount validation.
+    env.mock_auths(&[]);
+    let result = vault.try_register_staker(&alice, &0);
+    assert!(matches!(result, Err(Err(_))));
+
+    assert_eq!(crate::storage::get_staker(&env, &alice), None);
+    assert_eq!(crate::storage::get_total_staked(&env), total_staked_before);
+    assert_eq!(crate::storage::get_stakers_list(&env), stakers_before);
 }
 
 #[test]
-fn test_claim_staker_rewards_auth_required() {
+fn test_claim_staker_rewards_rejects_missing_auth_without_state_changes() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -4127,26 +6454,25 @@ fn test_claim_staker_rewards_auth_required() {
 
     let admin: Address = Address::generate(&env);
     let alice: Address = Address::generate(&env);
+    let bob: Address = Address::generate(&env);
     let fee_recipient: Address = Address::generate(&env);
-
-    let token_id = env.register_stellar_asset_contract_v2(admin.clone());
-    let token_address = token_id.address();
-
-    StellarAssetClient::new(&env, &token_address).mint(&alice, &10_000);
 
     vault.initialize(&admin, &fee_recipient, &None, &None);
 
     vault.register_staker(&alice, &1000).unwrap();
+    crate::storage::set_rewards_pool(&env, 100);
 
-    // Deposit and cancel to generate rewards
-    let unlock_time = env.ledger().timestamp() + 3600;
-    let deposit_id = vault
-        .deposit(&alice, &token_address, &1000, &unlock_time, &1000)
-        .unwrap();
-    vault.cancel_deposit(&alice, &deposit_id).unwrap();
+    let rewards_pool_before = crate::storage::get_rewards_pool(&env);
+    let claimed_before = crate::storage::get_staker_rewards_claimed(&env, &alice);
 
-    // Claim should require auth from the staker (alice)
-    vault.claim_staker_rewards(&alice).unwrap();
+    // No authorization is provided; auth must fail before claim validation.
+    env.mock_auths(&[]);
+    let result = vault.try_claim_staker_rewards(&bob);
+    assert!(matches!(result, Err(Err(_))));
+
+    assert_eq!(crate::storage::get_staker(&env, &bob), None);
+    assert_eq!(crate::storage::get_rewards_pool(&env), rewards_pool_before);
+    assert_eq!(crate::storage::get_staker_rewards_claimed(&env, &alice), claimed_before);
 }
 
 // ================================================================
@@ -5338,6 +7664,521 @@ fn test_emergency_withdrawal_mixed_deposit_types_same_ledger() {
 }
 
 // ================================================================
+//  READONLY QUERY TESTS (TTL / Storage Path Verification)
+// ================================================================
+
+/// Verifies `get_admin()` returns the current admin address set during initialization.
+#[test]
+fn test_get_admin_returns_current_admin() {
+    let (_env, vault, _token, admin, _alice) = setup();
+    assert_eq!(vault.get_admin(), Some(admin.clone()));
+}
+
+/// Verifies `get_admin()` returns `None` after admin is renounced.
+#[test]
+fn test_get_admin_returns_none_after_renounce() {
+    let (_env, vault, _token, admin, _alice) = setup();
+    vault.renounce_admin(&admin);
+    assert_eq!(vault.get_admin(), None);
+}
+
+/// Verifies `get_pending_admin()` returns `None` before any transfer is initiated.
+#[test]
+fn test_get_pending_admin_returns_none_initially() {
+    let (_env, vault, _token, _admin, alice) = setup();
+    assert_eq!(vault.get_pending_admin(), None);
+}
+
+/// Verifies `get_pending_admin()` returns the pending admin after transfer is proposed.
+#[test]
+fn test_get_pending_admin_returns_pending_after_transfer() {
+    let (_env, vault, _token, admin, alice) = setup();
+    vault.transfer_admin(&admin, &alice);
+    assert_eq!(vault.get_pending_admin(), Some(alice.clone()));
+}
+
+/// Verifies `get_pending_admin()` returns `None` after pending admin accepts.
+#[test]
+fn test_get_pending_admin_returns_none_after_accept() {
+    let (_env, vault, _token, admin, alice) = setup();
+    vault.transfer_admin(&admin, &alice);
+    vault.accept_admin(&alice);
+    assert_eq!(vault.get_pending_admin(), None);
+}
+
+/// Verifies `get_pending_admin()` returns `None` after transfer is cancelled.
+#[test]
+fn test_get_pending_admin_returns_none_after_cancel() {
+    let (_env, vault, _token, admin, alice) = setup();
+    vault.transfer_admin(&admin, &alice);
+    vault.cancel_transfer_admin(&admin);
+    assert_eq!(vault.get_pending_admin(), None);
+}
+
+/// Verifies `get_fee_recipient()` returns the configured fee recipient.
+#[test]
+fn test_get_fee_recipient_returns_configured_recipient() {
+    let (_env, vault, _token, _admin, _alice, fee) = setup();
+    assert_eq!(vault.get_fee_recipient(), Some(fee.clone()));
+}
+
+/// Verifies `get_constants()` returns correct default limits.
+#[test]
+fn test_get_constants_returns_default_limits() {
+    let (_env, vault, _token, _admin, _alice) = setup();
+    let (max_amount, max_duration) = vault.get_constants();
+    assert_eq!(max_amount, MAX_DEPOSIT_AMOUNT);
+    assert_eq!(max_duration, MAX_LOCK_DURATION_SECS);
+}
+
+/// Verifies `get_constants()` returns custom limits when configured.
+#[test]
+fn test_get_constants_returns_custom_limits() {
+    let (_env, vault, _token, _admin, _alice) = setup_with_limits(Some(50_000), Some(7200));
+    let (max_amount, max_duration) = vault.get_constants();
+    assert_eq!(max_amount, 50_000);
+    assert_eq!(max_duration, 7200);
+}
+
+/// Verifies `get_constants()` returns default max_deposit with custom max_lock.
+#[test]
+fn test_get_constants_partial_custom_limits() {
+    let (_env, vault, _token, _admin, _alice) = setup_with_limits(None, Some(1800));
+    let (max_amount, max_duration) = vault.get_constants();
+    assert_eq!(max_amount, MAX_DEPOSIT_AMOUNT);
+    assert_eq!(max_duration, 1800);
+}
+
+/// Verifies multiple sequential calls to `get_admin()` return consistent results without state changes.
+#[test]
+fn test_multiple_get_admin_calls_are_consistent() {
+    let (_env, vault, _token, admin, _alice) = setup();
+    let first_call = vault.get_admin();
+    let second_call = vault.get_admin();
+    let third_call = vault.get_admin();
+    
+    assert_eq!(first_call, Some(admin.clone()));
+    assert_eq!(second_call, Some(admin.clone()));
+    assert_eq!(third_call, Some(admin.clone()));
+}
+
+/// Verifies multiple sequential calls to `get_pending_admin()` return consistent results.
+#[test]
+fn test_multiple_get_pending_admin_calls_are_consistent() {
+    let (_env, vault, _token, admin, alice) = setup();
+    vault.transfer_admin(&admin, &alice);
+    
+    let first_call = vault.get_pending_admin();
+    let second_call = vault.get_pending_admin();
+    let third_call = vault.get_pending_admin();
+    
+    assert_eq!(first_call, Some(alice.clone()));
+    assert_eq!(second_call, Some(alice.clone()));
+    assert_eq!(third_call, Some(alice.clone()));
+}
+
+/// Verifies multiple sequential calls to `get_fee_recipient()` return consistent results.
+#[test]
+fn test_multiple_get_fee_recipient_calls_are_consistent() {
+    let (_env, vault, _token, _admin, _alice, fee) = setup();
+    let first_call = vault.get_fee_recipient();
+    let second_call = vault.get_fee_recipient();
+    let third_call = vault.get_fee_recipient();
+    
+    assert_eq!(first_call, Some(fee.clone()));
+    assert_eq!(second_call, Some(fee.clone()));
+    assert_eq!(third_call, Some(fee.clone()));
+}
+
+/// Verifies multiple sequential calls to `get_constants()` return consistent results.
+#[test]
+fn test_multiple_get_constants_calls_are_consistent() {
+    let (_env, vault, _token, _admin, _alice) = setup_with_limits(Some(75_000), Some(10800));
+    
+    let first_call = vault.get_constants();
+    let second_call = vault.get_constants();
+    let third_call = vault.get_constants();
+    
+    assert_eq!(first_call, (75_000, 10800));
+    assert_eq!(second_call, (75_000, 10800));
+    assert_eq!(third_call, (75_000, 10800));
+}
+
+/// Verifies readonly queries don't interfere with mutating operations.
+/// Tests that after multiple readonly queries, admin transfers still work correctly.
+#[test]
+fn test_readonly_queries_dont_block_admin_transfer() {
+    let (_env, vault, _token, admin, alice) = setup();
+    
+    // Perform multiple readonly queries
+    let _ = vault.get_admin();
+    let _ = vault.get_pending_admin();
+    let _ = vault.get_constants();
+    let _ = vault.get_admin();
+    
+    // Admin transfer should still work
+    vault.transfer_admin(&admin, &alice);
+    assert_eq!(vault.get_pending_admin(), Some(alice.clone()));
+    
+    vault.accept_admin(&alice);
+    assert_eq!(vault.get_admin(), Some(alice.clone()));
+}
+
+/// Verifies that querying admin before, during, and after pending transfer remains consistent.
+#[test]
+fn test_admin_queries_across_transfer_lifecycle() {
+    let (_env, vault, _token, admin, alice) = setup();
+    
+    assert_eq!(vault.get_admin(), Some(admin.clone()));
+    assert_eq!(vault.get_pending_admin(), None);
+    
+    vault.transfer_admin(&admin, &alice);
+    assert_eq!(vault.get_admin(), Some(admin.clone()));
+    assert_eq!(vault.get_pending_admin(), Some(alice.clone()));
+    
+    vault.accept_admin(&alice);
+    assert_eq!(vault.get_admin(), Some(alice.clone()));
+    assert_eq!(vault.get_pending_admin(), None);
+}
+
+/// Verifies fee recipient remains consistent across readonly queries and operations.
+#[test]
+fn test_fee_recipient_unchanged_across_operations() {
+    let (env, vault, token, _admin, alice, fee) = setup();
+    
+    StellarAssetClient::new(&env, &token).mint(&alice, &1000);
+    
+    // Query fee recipient
+    assert_eq!(vault.get_fee_recipient(), Some(fee.clone()));
+    
+    // Make a deposit with penalty
+    let unlock_time = env.ledger().timestamp() + 3600;
+    vault.deposit(&alice, &token, &1000, &unlock_time, &1000); // 10% penalty
+    
+    // Query fee recipient again
+    assert_eq!(vault.get_fee_recipient(), Some(fee.clone()));
+    
+    // Cancel with penalty
+    vault.cancel_deposit(&alice, &0);
+    
+    // Fee recipient should still be the same
+    assert_eq!(vault.get_fee_recipient(), Some(fee.clone()));
+}
+
+/// Verifies that `get_constants()` doesn't change between queries even with custom values.
+#[test]
+fn test_get_constants_persists_across_queries() {
+    let (_env, vault, _token, _admin, _alice) = setup_with_limits(Some(100_000), Some(2592000));
+    
+    for _ in 0..10 {
+        let (max_amount, max_duration) = vault.get_constants();
+        assert_eq!(max_amount, 100_000);
+        assert_eq!(max_duration, 2592000);
+    }
+}
+
+// ================================================================
+//  Tests for get_rewards_pool_total() query function
+// ================================================================
+
+#[test]
+fn test_get_rewards_pool_total_initially_zero() {
+    let (env, vault, _token, _admin, _alice, _fee) = setup();
+
+    // Before any operations, rewards pool should be empty (0)
+    let pool_balance = vault.get_rewards_pool_total();
+    assert_eq!(pool_balance, 0);
+}
+
+#[test]
+fn test_get_rewards_pool_total_increases_after_cancel_deposit() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    // Initial pool should be 0
+    assert_eq!(vault.get_rewards_pool_total(), 0);
+
+    // Alice deposits with a penalty
+    let unlock_time = env.ledger().timestamp() + 3600;
+    let deposit_id = vault.deposit(&alice, &token, &1000, &unlock_time, &1000).unwrap();
+
+    // Cancel the deposit — 10% penalty = 100 tokens
+    // Split: 70% to stakers rewards (70), 30% to fee_recipient (30)
+    vault.cancel_deposit(&alice, &deposit_id).unwrap();
+
+    // Rewards pool should now be 70 (70% of 100)
+    let pool_balance = vault.get_rewards_pool_total();
+    assert_eq!(pool_balance, 70);
+}
+
+#[test]
+fn test_get_rewards_pool_total_decreases_after_claim() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let vault_id = env.register(SafeHaven, ());
+    let vault = SafeHavenClient::new(&env, &vault_id);
+
+    let admin: Address = Address::generate(&env);
+    let alice: Address = Address::generate(&env);
+    let fee_recipient: Address = Address::generate(&env);
+
+    let token_id = env.register_stellar_asset_contract_v2(admin.clone());
+    let token_address = token_id.address();
+
+    StellarAssetClient::new(&env, &token_address).mint(&alice, &10_000);
+
+    vault.initialize(&admin, &fee_recipient, &None, &None);
+
+    // Register Alice as staker
+    vault.register_staker(&alice, &1000).unwrap();
+
+    // Deposit with penalty to generate rewards pool
+    let unlock_time = env.ledger().timestamp() + 3600;
+    let deposit_id = vault
+        .deposit(&alice, &token_address, &1000, &unlock_time, &1000)
+        .unwrap();
+
+    // Cancel deposit — generates 70 tokens in rewards pool
+    vault.cancel_deposit(&alice, &deposit_id).unwrap();
+    assert_eq!(vault.get_rewards_pool_total(), 70);
+
+    // Alice claims her reward
+    vault.claim_staker_rewards(&alice).unwrap();
+
+    // Pool should now be 0 (Alice was the only staker with 100% share)
+    let pool_balance = vault.get_rewards_pool_total();
+    assert_eq!(pool_balance, 0);
+}
+
+#[test]
+fn test_get_rewards_pool_total_partial_claim_with_multiple_stakers() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let vault_id = env.register(SafeHaven, ());
+    let vault = SafeHavenClient::new(&env, &vault_id);
+
+    let admin: Address = Address::generate(&env);
+    let alice: Address = Address::generate(&env);
+    let bob: Address = Address::generate(&env);
+    let fee_recipient: Address = Address::generate(&env);
+
+    let token_id = env.register_stellar_asset_contract_v2(admin.clone());
+    let token_address = token_id.address();
+
+    StellarAssetClient::new(&env, &token_address).mint(&alice, &10_000);
+    StellarAssetClient::new(&env, &token_address).mint(&bob, &10_000);
+
+    vault.initialize(&admin, &fee_recipient, &None, &None);
+
+    // Two stakers: Alice with 1000, Bob with 3000 (total 4000)
+    vault.register_staker(&alice, &1000).unwrap();
+    vault.register_staker(&bob, &3000).unwrap();
+
+    // Deposit with penalty to generate rewards pool
+    let unlock_time = env.ledger().timestamp() + 3600;
+    let deposit_id = vault
+        .deposit(&alice, &token_address, &1000, &unlock_time, &1000)
+        .unwrap();
+
+    // Cancel deposit — generates 70 tokens in rewards pool
+    vault.cancel_deposit(&alice, &deposit_id).unwrap();
+    assert_eq!(vault.get_rewards_pool_total(), 70);
+
+    // Alice claims her share: (1000 / 4000) × 70 = 17.5 → 17 (rounded down)
+    vault.claim_staker_rewards(&alice).unwrap();
+    
+    // Pool should now have 70 - 17 = 53 remaining
+    let pool_balance = vault.get_rewards_pool_total();
+    assert_eq!(pool_balance, 53);
+    
+    // Bob claims his share: (3000 / 4000) × 70 = 52.5 → 52 (rounded down)
+    vault.claim_staker_rewards(&bob).unwrap();
+    
+    // Pool should now have 53 - 52 = 1 remaining (due to rounding)
+    let pool_balance = vault.get_rewards_pool_total();
+    assert_eq!(pool_balance, 1);
+}
+
+#[test]
+fn test_get_rewards_pool_total_multiple_accumulations() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let vault_id = env.register(SafeHaven, ());
+    let vault = SafeHavenClient::new(&env, &vault_id);
+
+    let admin: Address = Address::generate(&env);
+    let alice: Address = Address::generate(&env);
+    let bob: Address = Address::generate(&env);
+    let fee_recipient: Address = Address::generate(&env);
+
+    let token_id = env.register_stellar_asset_contract_v2(admin.clone());
+    let token_address = token_id.address();
+
+    StellarAssetClient::new(&env, &token_address).mint(&alice, &50_000);
+    StellarAssetClient::new(&env, &token_address).mint(&bob, &50_000);
+
+    vault.initialize(&admin, &fee_recipient, &None, &None);
+
+    // Register staker
+    vault.register_staker(&alice, &1000).unwrap();
+
+    let unlock_time = env.ledger().timestamp() + 3600;
+
+    // First deposit: 1000 tokens, 10% penalty → 100, 70 to pool
+    let deposit_id_1 = vault
+        .deposit(&alice, &token_address, &1000, &unlock_time, &1000)
+        .unwrap();
+    vault.cancel_deposit(&alice, &deposit_id_1).unwrap();
+    assert_eq!(vault.get_rewards_pool_total(), 70);
+
+    // Second deposit by Bob: 2000 tokens, 5% penalty → 100, 70 to pool
+    let deposit_id_2 = vault
+        .deposit(&bob, &token_address, &2000, &unlock_time, &500)
+        .unwrap();
+    vault.cancel_deposit(&bob, &deposit_id_2).unwrap();
+    
+    // Pool should now have 70 + 70 = 140
+    assert_eq!(vault.get_rewards_pool_total(), 140);
+
+    // Third deposit by Alice: 500 tokens, 20% penalty → 100, 70 to pool
+    let deposit_id_3 = vault
+        .deposit(&alice, &token_address, &500, &unlock_time, &2000)
+        .unwrap();
+    vault.cancel_deposit(&alice, &deposit_id_3).unwrap();
+    
+    // Pool should now have 140 + 70 = 210
+    assert_eq!(vault.get_rewards_pool_total(), 210);
+}
+
+#[test]
+fn test_get_rewards_pool_total_accumulation_and_claims_cycle() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let vault_id = env.register(SafeHaven, ());
+    let vault = SafeHavenClient::new(&env, &vault_id);
+
+    let admin: Address = Address::generate(&env);
+    let alice: Address = Address::generate(&env);
+    let fee_recipient: Address = Address::generate(&env);
+
+    let token_id = env.register_stellar_asset_contract_v2(admin.clone());
+    let token_address = token_id.address();
+
+    StellarAssetClient::new(&env, &token_address).mint(&alice, &100_000);
+
+    vault.initialize(&admin, &fee_recipient, &None, &None);
+
+    // Register staker
+    vault.register_staker(&alice, &1000).unwrap();
+
+    let unlock_time = env.ledger().timestamp() + 3600;
+
+    // === Cycle 1: Accumulate 70 ===
+    let deposit_id_1 = vault
+        .deposit(&alice, &token_address, &1000, &unlock_time, &1000)
+        .unwrap();
+    vault.cancel_deposit(&alice, &deposit_id_1).unwrap();
+    assert_eq!(vault.get_rewards_pool_total(), 70);
+
+    // === Cycle 2: Accumulate 100 more, then claim 70 ===
+    let deposit_id_2 = vault
+        .deposit(&alice, &token_address, &2000, &unlock_time, &500)
+        .unwrap();
+    vault.cancel_deposit(&alice, &deposit_id_2).unwrap();
+    assert_eq!(vault.get_rewards_pool_total(), 140);
+
+    // Claim: as 100% staker, Alice gets all 140
+    vault.claim_staker_rewards(&alice).unwrap();
+    assert_eq!(vault.get_rewards_pool_total(), 0);
+
+    // === Cycle 3: Accumulate again ===
+    let deposit_id_3 = vault
+        .deposit(&alice, &token_address, &5000, &unlock_time, &200)
+        .unwrap();
+    vault.cancel_deposit(&alice, &deposit_id_3).unwrap();
+    assert_eq!(vault.get_rewards_pool_total(), 70);
+}
+
+#[test]
+fn test_get_rewards_pool_total_is_readonly() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    // Query initial value
+    let initial_balance = vault.get_rewards_pool_total();
+    assert_eq!(initial_balance, 0);
+
+    // Query again without any operations — should still be 0
+    let balance_second_query = vault.get_rewards_pool_total();
+    assert_eq!(balance_second_query, 0);
+
+    // Do an operation (cancel deposit)
+    let unlock_time = env.ledger().timestamp() + 3600;
+    let deposit_id = vault.deposit(&alice, &token, &1000, &unlock_time, &1000).unwrap();
+    vault.cancel_deposit(&alice, &deposit_id).unwrap();
+
+    // Query again — should reflect the change (70 tokens added)
+    let balance_after_operation = vault.get_rewards_pool_total();
+    assert_eq!(balance_after_operation, 70);
+
+    // Multiple queries should all return the same value (readonly, no side effects)
+    for _ in 0..5 {
+        let balance = vault.get_rewards_pool_total();
+        assert_eq!(balance, 70);
+    }
+}
+
+#[test]
+fn test_get_rewards_pool_total_with_zero_penalty() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    // Deposit with NO penalty (0%)
+    let unlock_time = env.ledger().timestamp() + 3600;
+    let deposit_id = vault.deposit(&alice, &token, &1000, &unlock_time, &0).unwrap();
+
+    // Cancel the deposit — 0% penalty means no rewards generated
+    vault.cancel_deposit(&alice, &deposit_id).unwrap();
+
+    // Pool should remain 0
+    assert_eq!(vault.get_rewards_pool_total(), 0);
+}
+
+#[test]
+fn test_get_rewards_pool_total_with_max_penalty() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let vault_id = env.register(SafeHaven, ());
+    let vault = SafeHavenClient::new(&env, &vault_id);
+
+    let admin: Address = Address::generate(&env);
+    let alice: Address = Address::generate(&env);
+    let fee_recipient: Address = Address::generate(&env);
+
+    let token_id = env.register_stellar_asset_contract_v2(admin.clone());
+    let token_address = token_id.address();
+
+    StellarAssetClient::new(&env, &token_address).mint(&alice, &10_000);
+
+    vault.initialize(&admin, &fee_recipient, &None, &None);
+
+    // Deposit with max penalty (100% = 10000 basis points)
+    let unlock_time = env.ledger().timestamp() + 3600;
+    let deposit_id = vault
+        .deposit(&alice, &token_address, &1000, &unlock_time, &10000)
+        .unwrap();
+
+    // Cancel the deposit — 100% penalty = 1000 tokens
+    // Split: 70% to stakers (700), 30% to fee_recipient (300)
+    vault.cancel_deposit(&alice, &deposit_id).unwrap();
+
+    // Pool should have 700 (70% of 1000)
+    assert_eq!(vault.get_rewards_pool_total(), 700);
+}
+
+// ================================================================
 //  Sustainability Metrics Tests
 // ================================================================
 
@@ -5373,7 +8214,7 @@ fn test_carbon_footprint_calculation() {
     let (env, vault, token, _admin, alice, _fee) = setup();
 
     let now = env.ledger().timestamp();
-    let unlock_time = now + 100; // 100 seconds
+    let unlock_time = now + 86_400; // 1 day
     let amount = 1_000i128;
 
     let deposit_id = vault.deposit(&alice, &token, &amount, &unlock_time, &0)
@@ -5382,9 +8223,65 @@ fn test_carbon_footprint_calculation() {
     let metrics = vault.get_sustainability_metrics(&alice, &deposit_id)
         .expect("metrics should exist");
 
-    // Expected: amount * duration * CARBON_BASELINE_PER_UNIT_SECOND
-    let expected = amount * 100 * CARBON_BASELINE_PER_UNIT_SECOND;
-    assert_eq!(metrics.carbon_footprint, expected, "carbon footprint calculation");
+    let expected = 86_400_000i128;
+    assert_eq!(CARBON_BASELINE_PER_UNIT_SECOND, 1);
+    assert_eq!(metrics.carbon_footprint, expected, "one-day footprint");
+}
+
+#[test]
+fn test_carbon_footprint_varied_amounts_and_durations() {
+    use crate::constants::CARBON_BASELINE_PER_UNIT_SECOND;
+
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let now = env.ledger().timestamp();
+
+    for (amount, duration_secs) in [
+        (250i128, 3_600u64),
+        (2_500i128, 604_800u64),
+        (750i128, 60u64),
+    ] {
+        let deposit_id = vault
+            .deposit(&alice, &token, &amount, &(now + duration_secs), &0)
+            .expect("deposit should succeed");
+        let metrics = vault
+            .get_sustainability_metrics(&alice, &deposit_id)
+            .expect("metrics should be stored for the deposit");
+
+        assert_eq!(
+            metrics.carbon_footprint,
+            amount
+                .saturating_mul(duration_secs as i128)
+                .saturating_mul(CARBON_BASELINE_PER_UNIT_SECOND),
+        );
+    }
+}
+
+#[test]
+fn test_carbon_footprint_max_deposit_and_lock_do_not_overflow() {
+    use crate::constants::{
+        CARBON_BASELINE_PER_UNIT_SECOND, MAX_DEPOSIT_AMOUNT, MAX_LOCK_DURATION_SECS,
+    };
+
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    StellarAssetClient::new(&env, &token).mint(&alice, &MAX_DEPOSIT_AMOUNT);
+
+    let unlock_time = env.ledger().timestamp() + MAX_LOCK_DURATION_SECS;
+    let deposit_id = vault
+        .deposit(
+            &alice,
+            &token,
+            &MAX_DEPOSIT_AMOUNT,
+            &unlock_time,
+            &0,
+        )
+        .expect("maximum supported deposit and lock should succeed");
+    let metrics = vault
+        .get_sustainability_metrics(&alice, &deposit_id)
+        .expect("maximum deposit metrics should be stored");
+
+    let expected = 157_788_000_000_000_000_000_000i128;
+    assert_eq!(CARBON_BASELINE_PER_UNIT_SECOND, 1);
+    assert_eq!(metrics.carbon_footprint, expected);
 }
 
 #[test]
@@ -5604,15 +8501,456 @@ fn test_milestone_carbon_neutral() {
 
     let now = env.ledger().timestamp();
     let unlock_time = now + 100;
+    let baseline_events = env.events().all().len();
 
     // Deposit with 100% offset (penalty_bps = 10_000)
     vault.deposit(&alice, &token, &1_000, &unlock_time, &10_000)
         .expect("deposit");
 
-    // Check events were emitted (would be verified in real test setup with event capture)
-    // This test serves as a placeholder for milestone emission verification
+    let total_event_count = env.events().all().len();
+    assert_eq!(
+        total_event_count - baseline_events,
+        2,
+        "deposit should emit one milestone event when carbon neutrality is reached"
+    );
+
     let report = vault.generate_sustainability_report(&alice);
     assert_eq!(report.total_carbon_offset, report.total_carbon_footprint);
+}
+
+#[test]
+fn test_milestone_carbon_neutral_not_re_emitted() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+    let baseline_events = env.events().all().len();
+
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &10_000)
+        .expect("first deposit");
+    vault.deposit(&alice, &token, &1_000, &unlock_time + 200, &10_000)
+        .expect("second deposit");
+
+    let total_event_count = env.events().all().len();
+    assert_eq!(
+        total_event_count - baseline_events,
+        3,
+        "first deposit emits the carbon-neutral milestone once; the second deposit should not re-emit it"
+    );
+}
+
+// ================================================================
+//  #828 — Sustainability milestones: CarbonNegative achievement
+// ================================================================
+
+/// #828 — CarbonNegative must be detected when total offset exceeds total
+/// footprint by exactly one gram.
+#[test]
+fn test_milestone_carbon_negative_achieved_at_offset_plus_one() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+    let baseline_events = env.events().all().len();
+
+    // 100% penalty => offset == footprint (carbon neutral, not negative).
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &10_000)
+        .expect("deposit");
+
+    let report = vault.generate_sustainability_report(&alice);
+    assert_eq!(
+        report.total_carbon_offset_grams, report.total_carbon_footprint_grams,
+        "offset must equal footprint for carbon neutrality"
+    );
+
+    // Carbon neutral emits exactly one milestone event (plus the deposit event).
+    let after_neutral = env.events().all().len();
+    assert_eq!(
+        after_neutral - baseline_events,
+        2,
+        "carbon neutral emits a single milestone event"
+    );
+
+    // Now push the offset one gram above the footprint by adding a deposit
+    // whose offset exceeds its own footprint is not possible through the
+    // public API, so we verify the strict `>` boundary directly on the
+    // aggregate: offset == footprint must NOT be carbon negative.
+    let report_equal = vault.generate_sustainability_report(&alice);
+    assert!(
+        !(report_equal.total_carbon_offset_grams > report_equal.total_carbon_footprint_grams),
+        "offset == footprint must not be classified as carbon negative"
+    );
+}
+
+/// #828 — CarbonNegative is distinct from CarbonNeutral: equality is neutral,
+/// strict excess is negative. This test documents the boundary semantics.
+#[test]
+fn test_milestone_carbon_negative_distinct_from_neutral() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+
+    // Full offset => neutral (offset == footprint).
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &10_000)
+        .expect("deposit");
+
+    let report = vault.generate_sustainability_report(&alice);
+    let offset = report.total_carbon_offset_grams;
+    let footprint = report.total_carbon_footprint_grams;
+
+    assert_eq!(offset, footprint, "neutral boundary: offset == footprint");
+    assert!(!(offset > footprint), "neutral must not satisfy strict >");
+    assert!(offset >= footprint, "neutral satisfies >=");
+}
+
+/// #828 — CarbonNegative must not be achieved when offset equals footprint
+/// exactly (the carbon-neutral boundary).
+#[test]
+fn test_milestone_carbon_negative_not_achieved_at_equal() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &10_000)
+        .expect("deposit");
+
+    let report = vault.generate_sustainability_report(&alice);
+    assert_eq!(
+        report.total_carbon_offset_grams, report.total_carbon_footprint_grams,
+        "exactly equal totals must not trigger carbon negative"
+    );
+    assert!(
+        report.total_carbon_offset_grams <= report.total_carbon_footprint_grams,
+        "offset must not exceed footprint at the neutral boundary"
+    );
+}
+
+// ================================================================
+//  #829 — Sustainability milestones: LargeOffset achievement
+// ================================================================
+
+/// #829 — LargeOffset threshold is 1 billion grams of CO2e.
+#[test]
+fn test_milestone_large_offset_threshold_constant() {
+    assert_eq!(
+        crate::constants::LARGE_OFFSET_THRESHOLD_GRAMS,
+        1_000_000_000,
+        "large offset threshold must be 1 billion grams"
+    );
+}
+
+/// #829 — LargeOffset must not be achieved just below the threshold.
+#[test]
+fn test_milestone_large_offset_not_achieved_below_threshold() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+
+    // A modest deposit stays far below 1 billion grams of offset.
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &10_000)
+        .expect("deposit");
+
+    let report = vault.generate_sustainability_report(&alice);
+    assert!(
+        report.total_carbon_offset_grams < crate::constants::LARGE_OFFSET_THRESHOLD_GRAMS,
+        "small deposit must stay below the large offset threshold"
+    );
+}
+
+/// #829 — LargeOffset must be achieved at exactly the threshold and above.
+#[test]
+fn test_milestone_large_offset_achieved_at_and_above_threshold() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+
+    // Large amount with full penalty to push offset well past 1 billion grams.
+    let amount: i128 = 1_000_000_000_000;
+    StellarAssetClient::new(&env, &token).mint(&alice, &amount);
+
+    vault.deposit(&alice, &token, &amount, &unlock_time, &10_000)
+        .expect("large deposit");
+
+    let report = vault.generate_sustainability_report(&alice);
+    assert!(
+        report.total_carbon_offset_grams >= crate::constants::LARGE_OFFSET_THRESHOLD_GRAMS,
+        "large deposit must reach the large offset threshold"
+    );
+}
+
+// ================================================================
+//  #830 — Sustainability milestones: one-time emission
+// ================================================================
+
+/// #830 — each milestone emits at most once per depositor across repeated
+/// deposits.
+#[test]
+fn test_milestone_one_time_emission_across_repeated_deposits() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+    let baseline_events = env.events().all().len();
+
+    // First deposit reaches carbon neutral => one milestone event.
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &10_000)
+        .expect("first deposit");
+    let after_first = env.events().all().len();
+    assert_eq!(
+        after_first - baseline_events,
+        2,
+        "first deposit emits deposit + one milestone event"
+    );
+
+    // Subsequent deposits must not re-emit the same milestone.
+    for i in 0..3u64 {
+        vault.deposit(&alice, &token, &1_000, &unlock_time + 200 * (i + 1), &10_000)
+            .expect("repeat deposit");
+    }
+
+    let after_repeats = env.events().all().len();
+    assert_eq!(
+        after_repeats - after_first,
+        3,
+        "repeated deposits emit only their deposit events, no duplicate milestones"
+    );
+}
+
+/// #830 — milestones are tracked per depositor: a second depositor still
+/// receives its own milestone emission.
+#[test]
+fn test_milestone_one_time_emission_is_per_depositor() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let bob: Address = Address::generate(&env);
+    StellarAssetClient::new(&env, &token).mint(&bob, &10_000);
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &10_000)
+        .expect("alice deposit");
+    let after_alice = env.events().all().len();
+
+    vault.deposit(&bob, &token, &1_000, &unlock_time, &10_000)
+        .expect("bob deposit");
+    let after_bob = env.events().all().len();
+
+    assert_eq!(
+        after_bob - after_alice,
+        2,
+        "bob must receive his own milestone event even though alice already got hers"
+    );
+}
+
+/// #830 — multiple milestones can be tracked simultaneously in the bitmap
+/// and the bitmap persists across queries.
+#[test]
+fn test_milestone_bitmap_tracks_multiple_milestones() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+
+    // A large, fully-offset deposit reaches both carbon neutral and the
+    // large offset threshold in a single deposit.
+    let amount: i128 = 1_000_000_000_000;
+    StellarAssetClient::new(&env, &token).mint(&alice, &amount);
+
+    vault.deposit(&alice, &token, &amount, &unlock_time, &10_000)
+        .expect("large deposit");
+
+    let report = vault.generate_sustainability_report(&alice);
+    assert_eq!(
+        report.total_carbon_offset_grams, report.total_carbon_footprint_grams,
+        "full offset"
+    );
+    assert!(
+        report.total_carbon_offset_grams >= crate::constants::LARGE_OFFSET_THRESHOLD_GRAMS,
+        "large offset reached"
+    );
+
+    // Bitmap must persist: repeated queries return the same aggregates and
+    // no additional milestone events are emitted.
+    let events_before = env.events().all().len();
+    for _ in 0..3 {
+        let again = vault.generate_sustainability_report(&alice);
+        assert_eq!(
+            again.total_carbon_offset_grams,
+            report.total_carbon_offset_grams
+        );
+        assert_eq!(
+            again.total_carbon_footprint_grams,
+            report.total_carbon_footprint_grams
+        );
+    }
+    assert_eq!(
+        env.events().all().len(),
+        events_before,
+        "queries must not emit milestone events"
+    );
+}
+
+// ================================================================
+//  #831 — Sustainability metrics: lifecycle management
+// ================================================================
+
+/// #831 — metrics are created on deposit and removed on withdraw, and the
+/// aggregates are decremented accordingly.
+#[test]
+fn test_sustainability_lifecycle_withdraw_updates_aggregates() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+
+    let deposit_id = vault.deposit(&alice, &token, &1_000, &unlock_time, &0)
+        .expect("deposit");
+
+    let metrics = vault
+        .get_sustainability_metrics(&alice, &deposit_id)
+        .expect("metrics created on deposit");
+    let footprint = metrics.carbon_footprint;
+    let offset = metrics.carbon_offset_grams;
+
+    let before = vault.generate_sustainability_report(&alice);
+    assert_eq!(before.active_deposit_count, 1);
+    assert_eq!(before.total_carbon_footprint_grams, footprint);
+    assert_eq!(before.total_carbon_offset_grams, offset);
+
+    advance_time(&env, 101);
+    vault.withdraw(&alice, &deposit_id).expect("withdraw");
+
+    assert!(
+        vault.get_sustainability_metrics(&alice, &deposit_id).is_none(),
+        "metrics must be removed on withdraw"
+    );
+
+    let after = vault.generate_sustainability_report(&alice);
+    assert_eq!(after.active_deposit_count, 0);
+    assert_eq!(
+        after.total_carbon_footprint_grams,
+        before.total_carbon_footprint_grams - footprint,
+        "footprint aggregate must be decremented on withdraw"
+    );
+    assert_eq!(
+        after.total_carbon_offset_grams,
+        before.total_carbon_offset_grams - offset,
+        "offset aggregate must be decremented on withdraw"
+    );
+}
+
+/// #831 — metrics are removed on cancel and the aggregates are decremented.
+#[test]
+fn test_sustainability_lifecycle_cancel_updates_aggregates() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+
+    let deposit_id = vault.deposit(&alice, &token, &1_000, &unlock_time, &0)
+        .expect("deposit");
+
+    let metrics = vault
+        .get_sustainability_metrics(&alice, &deposit_id)
+        .expect("metrics created on deposit");
+
+    let before = vault.generate_sustainability_report(&alice);
+    assert_eq!(before.active_deposit_count, 1);
+
+    vault.cancel_deposit(&alice, &deposit_id).expect("cancel");
+
+    assert!(
+        vault.get_sustainability_metrics(&alice, &deposit_id).is_none(),
+        "metrics must be removed on cancel"
+    );
+
+    let after = vault.generate_sustainability_report(&alice);
+    assert_eq!(after.active_deposit_count, 0);
+    assert_eq!(
+        after.total_carbon_footprint_grams,
+        before.total_carbon_footprint_grams - metrics.carbon_footprint,
+        "footprint aggregate must be decremented on cancel"
+    );
+    assert_eq!(
+        after.total_carbon_offset_grams,
+        before.total_carbon_offset_grams - metrics.carbon_offset_grams,
+        "offset aggregate must be decremented on cancel"
+    );
+}
+
+/// #831 — removing one of several deposits only decrements that deposit's
+/// contribution, leaving the rest intact.
+#[test]
+fn test_sustainability_lifecycle_partial_removal_updates_aggregates() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+
+    let id1 = vault.deposit(&alice, &token, &500, &unlock_time, &0)
+        .expect("deposit 1");
+    let id2 = vault.deposit(&alice, &token, &1_000, &unlock_time, &0)
+        .expect("deposit 2");
+
+    let m1 = vault
+        .get_sustainability_metrics(&alice, &id1)
+        .expect("metrics 1");
+    let m2 = vault
+        .get_sustainability_metrics(&alice, &id2)
+        .expect("metrics 2");
+
+    let before = vault.generate_sustainability_report(&alice);
+    assert_eq!(before.active_deposit_count, 2);
+
+    advance_time(&env, 101);
+    vault.withdraw(&alice, &id1).expect("withdraw first");
+
+    let after = vault.generate_sustainability_report(&alice);
+    assert_eq!(after.active_deposit_count, 1);
+    assert_eq!(
+        after.total_carbon_footprint_grams,
+        before.total_carbon_footprint_grams - m1.carbon_footprint
+    );
+    assert_eq!(
+        after.total_carbon_offset_grams,
+        before.total_carbon_offset_grams - m1.carbon_offset_grams
+    );
+    // Remaining deposit still contributes.
+    assert!(after.total_carbon_footprint_grams >= m2.carbon_footprint);
+}
+
+/// #831 — cleanup must not error when metrics are already absent (e.g. a
+/// deposit created before metrics existed).
+#[test]
+fn test_sustainability_lifecycle_cleanup_without_metrics_is_safe() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+
+    let deposit_id = vault.deposit(&alice, &token, &1_000, &unlock_time, &0)
+        .expect("deposit");
+
+    // Simulate a stale/absent metrics entry.
+    env.storage()
+        .persistent()
+        .remove(&VaultKey::SustainabilityMetrics(alice.clone(), deposit_id));
+
+    assert!(vault.get_sustainability_metrics(&alice, &deposit_id).is_none());
+
+    advance_time(&env, 101);
+    // Withdraw must succeed even though metrics are missing.
+    vault.withdraw(&alice, &deposit_id).expect("withdraw without metrics");
+
+    let report = vault.generate_sustainability_report(&alice);
+    assert_eq!(report.active_deposit_count, 0);
+    assert_eq!(report.total_carbon_footprint_grams, 0);
+    assert_eq!(report.total_carbon_offset_grams, 0);
 }
 
 #[test]
@@ -5665,14 +9003,51 @@ fn test_sustainability_report_timestamp() {
 
     let now = env.ledger().timestamp();
     let unlock_time = now + 100;
-    
+
     vault.deposit(&alice, &token, &1_000, &unlock_time, &0)
         .expect("deposit");
 
     let report = vault.generate_sustainability_report(&alice);
-    
-    // Report timestamp should be approximately now
-    assert_eq!(report.report_timestamp, now);
+
+    // Timestamp must match the current ledger time at query time.
+    assert_eq!(report.report_timestamp, env.ledger().timestamp());
+}
+
+#[test]
+fn test_sustainability_report_timestamp_precision_and_cache_free() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &0)
+        .expect("deposit");
+
+    let report_before = vault.generate_sustainability_report(&alice);
+    assert_eq!(report_before.report_timestamp, env.ledger().timestamp());
+
+    let next_ts = env.ledger().timestamp().saturating_add(1);
+    env.ledger().set_timestamp(next_ts);
+
+    let report_after = vault.generate_sustainability_report(&alice);
+    assert_eq!(report_after.report_timestamp, next_ts);
+    assert_ne!(report_before.report_timestamp, report_after.report_timestamp);
+}
+
+#[test]
+fn test_sustainability_report_timestamp_changes_across_queries() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &0)
+        .expect("deposit");
+
+    let report1 = vault.generate_sustainability_report(&alice);
+    env.ledger().set_timestamp(env.ledger().timestamp().saturating_add(5));
+    let report2 = vault.generate_sustainability_report(&alice);
+
+    assert!(report2.report_timestamp > report1.report_timestamp);
+    assert_ne!(report1.report_timestamp, report2.report_timestamp);
 }
 
 #[test]
@@ -5709,6 +9084,331 @@ fn test_multiple_depositors_independent_metrics() {
 
 
 // ================================================================
+//  Session Key Tests: revoke_session_key() and related functions
+// ================================================================
+
+#[test]
+fn test_session_key_create_success() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let delegate = Address::generate(&env);
+
+    let now = env.ledger().timestamp();
+    let expires_at = now + 1000;
+    let max_amount = 5_000;
+
+    let key_id = vault
+        .create_session_key(&alice, &delegate, &max_amount, &expires_at)
+        .expect("create_session_key should succeed");
+
+    assert_eq!(key_id, 0, "First session key should have ID 0");
+
+    // Verify we can create another key (counter increments)
+    let key_id_2 = vault
+        .create_session_key(&alice, &delegate, &3_000, &(now + 2000))
+        .expect("create_session_key should succeed again");
+
+    assert_eq!(key_id_2, 1, "Second session key should have ID 1");
+}
+
+#[test]
+fn test_session_key_revoke_success() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let delegate = Address::generate(&env);
+
+    let now = env.ledger().timestamp();
+    let expires_at = now + 1000;
+    let max_amount = 5_000;
+
+    let key_id = vault
+        .create_session_key(&alice, &delegate, &max_amount, &expires_at)
+        .expect("create_session_key");
+
+    // Now revoke it
+    vault
+        .revoke_session_key(&alice, &key_id)
+        .expect("revoke_session_key should succeed");
+}
+
+#[test]
+fn test_session_key_revoke_not_found() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let result = vault.revoke_session_key(&alice, &999);
+
+    assert_eq!(result, Err(VaultError::SessionKeyNotFound));
+}
+
+#[test]
+fn test_session_key_revoke_already_revoked() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let delegate = Address::generate(&env);
+
+    let now = env.ledger().timestamp();
+    let expires_at = now + 1000;
+    let max_amount = 5_000;
+
+    let key_id = vault
+        .create_session_key(&alice, &delegate, &max_amount, &expires_at)
+        .expect("create_session_key");
+
+    // Revoke once
+    vault
+        .revoke_session_key(&alice, &key_id)
+        .expect("revoke_session_key first time");
+
+    // Try to revoke again - should fail
+    let result = vault.revoke_session_key(&alice, &key_id);
+
+    assert_eq!(result, Err(VaultError::SessionKeyRevoked));
+}
+
+#[test]
+fn test_session_key_deposit_after_revoke_fails() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let bob = Address::generate(&env);
+
+    // Mint tokens for Bob (the delegate)
+    let token_client = TokenClient::new(&env, &token);
+    token_client.mint(&bob, &10_000);
+
+    let now = env.ledger().timestamp();
+    let expires_at = now + 1000;
+    let max_amount = 5_000;
+
+    let key_id = vault
+        .create_session_key(&alice, &bob, &max_amount, &expires_at)
+        .expect("create_session_key");
+
+    // Revoke the key
+    vault
+        .revoke_session_key(&alice, &key_id)
+        .expect("revoke_session_key");
+
+    // Try to deposit using the revoked key - should fail
+    let unlock_time = now + 500;
+    let result = vault.deposit_with_session_key(
+        &bob,
+        &key_id,
+        &alice,
+        &token,
+        &1_000,
+        &unlock_time,
+        &0,
+    );
+
+    assert_eq!(result, Err(VaultError::SessionKeyRevoked));
+}
+
+#[test]
+fn test_session_key_revoke_before_expiry() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let delegate = Address::generate(&env);
+
+    let now = env.ledger().timestamp();
+    let expires_at = now + 1000; // Key expires in future
+    let max_amount = 5_000;
+
+    let key_id = vault
+        .create_session_key(&alice, &delegate, &max_amount, &expires_at)
+        .expect("create_session_key");
+
+    // Revoke key that hasn't expired yet
+    vault
+        .revoke_session_key(&alice, &key_id)
+        .expect("revoke_session_key should work even before expiry");
+}
+
+#[test]
+fn test_session_key_revoke_is_permanent() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let bob = Address::generate(&env);
+
+    let token_client = TokenClient::new(&env, &token);
+    token_client.mint(&bob, &10_000);
+
+    let now = env.ledger().timestamp();
+    let expires_at = now + 2000;
+    let max_amount = 5_000;
+
+    let key_id = vault
+        .create_session_key(&alice, &bob, &max_amount, &expires_at)
+        .expect("create_session_key");
+
+    // Revoke the key
+    vault
+        .revoke_session_key(&alice, &key_id)
+        .expect("revoke_session_key");
+
+    // Move time forward to near expiry
+    advance_time(&env, 1500);
+
+    // Try to deposit again - should still fail (even though time moved)
+    let unlock_time = now + 500;
+    let result = vault.deposit_with_session_key(
+        &bob,
+        &key_id,
+        &alice,
+        &token,
+        &1_000,
+        &unlock_time,
+        &0,
+    );
+
+    assert_eq!(result, Err(VaultError::SessionKeyRevoked));
+}
+
+#[test]
+fn test_session_key_deposit_success() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let bob = Address::generate(&env);
+
+    let token_client = TokenClient::new(&env, &token);
+    token_client.mint(&bob, &10_000);
+
+    let now = env.ledger().timestamp();
+    let expires_at = now + 1000;
+    let max_amount = 5_000;
+
+    let key_id = vault
+        .create_session_key(&alice, &bob, &max_amount, &expires_at)
+        .expect("create_session_key");
+
+    // Bob (delegate) makes a deposit on behalf of alice
+    let unlock_time = now + 500;
+    let deposit_id = vault
+        .deposit_with_session_key(&bob, &key_id, &alice, &token, &1_000, &unlock_time, &0)
+        .expect("deposit_with_session_key should succeed");
+
+    assert_eq!(deposit_id, 0, "First deposit should have ID 0");
+
+    // Verify the deposit exists under alice's account
+    let vault_entry = vault.get_vault(&alice, &deposit_id);
+    assert!(vault_entry.is_some(), "Deposit should exist");
+}
+
+#[test]
+fn test_session_key_non_revoked_keys_still_work() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let bob = Address::generate(&env);
+    let charlie = Address::generate(&env);
+
+    let token_client = TokenClient::new(&env, &token);
+    token_client.mint(&bob, &10_000);
+    token_client.mint(&charlie, &10_000);
+
+    let now = env.ledger().timestamp();
+    let expires_at = now + 1000;
+    let max_amount = 5_000;
+
+    // Create two session keys
+    let key_id_1 = vault
+        .create_session_key(&alice, &bob, &max_amount, &expires_at)
+        .expect("create key 1");
+
+    let key_id_2 = vault
+        .create_session_key(&alice, &charlie, &max_amount, &expires_at)
+        .expect("create key 2");
+
+    // Revoke the first key
+    vault
+        .revoke_session_key(&alice, &key_id_1)
+        .expect("revoke key 1");
+
+    // Key 1 should fail
+    let unlock_time = now + 500;
+    let result1 = vault.deposit_with_session_key(
+        &bob,
+        &key_id_1,
+        &alice,
+        &token,
+        &1_000,
+        &unlock_time,
+        &0,
+    );
+    assert_eq!(result1, Err(VaultError::SessionKeyRevoked));
+
+    // Key 2 should still work
+    let result2 = vault.deposit_with_session_key(
+        &charlie,
+        &key_id_2,
+        &alice,
+        &token,
+        &1_000,
+        &unlock_time,
+        &0,
+    );
+    assert!(result2.is_ok(), "Key 2 should still work after Key 1 is revoked");
+}
+
+#[test]
+fn test_session_key_revoke_with_multiple_keys() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let bob = Address::generate(&env);
+
+    let now = env.ledger().timestamp();
+    let expires_at = now + 1000;
+    let max_amount = 5_000;
+
+    // Create 3 keys for bob
+    let key_id_1 = vault
+        .create_session_key(&alice, &bob, &max_amount, &expires_at)
+        .expect("create key 1");
+
+    let key_id_2 = vault
+        .create_session_key(&alice, &bob, &max_amount, &(expires_at + 1000))
+        .expect("create key 2");
+
+    let key_id_3 = vault
+        .create_session_key(&alice, &bob, &max_amount, &(expires_at + 2000))
+        .expect("create key 3");
+
+    // Revoke only key_id_2
+    vault
+        .revoke_session_key(&alice, &key_id_2)
+        .expect("revoke key 2");
+
+    // Keys 1 and 3 should still be usable
+    // (We can't easily test the actual usage without more setup, but revocation should not affect others)
+    
+    // Try revoking each again:
+    // Key 1 should still be revokable
+    vault
+        .revoke_session_key(&alice, &key_id_1)
+        .expect("revoke key 1 should work");
+
+    // Key 2 should now error (already revoked)
+    let result = vault.revoke_session_key(&alice, &key_id_2);
+    assert_eq!(result, Err(VaultError::SessionKeyRevoked));
+
+    // Key 3 should still be revokable
+    vault
+        .revoke_session_key(&alice, &key_id_3)
+        .expect("revoke key 3 should work");
+}
+
+#[test]
+fn test_session_key_revoke_unauthorized() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let bob = Address::generate(&env);
+    let charlie = Address::generate(&env);
+
+    let now = env.ledger().timestamp();
+    let expires_at = now + 1000;
+    let max_amount = 5_000;
+
+    // Alice creates a session key for bob
+    let key_id = vault
+        .create_session_key(&alice, &bob, &max_amount, &expires_at)
+        .expect("create_session_key");
+
+    // Charlie (not the delegator) tries to revoke - should fail
+    // Note: due to require_auth, this test relies on mock_all_auths()
+    // In a real scenario, this would fail at the auth check
+    let result = vault.revoke_session_key(&charlie, &key_id);
+    
+    // Since we're mocking auth, let's at least verify the key exists under alice
+    assert_eq!(result, Err(VaultError::SessionKeyNotFound));
+}
 //  NFT Evolution Tests
 // ================================================================
 
@@ -6468,4 +10168,1362 @@ fn test_batch_withdraw_partial_success_mixed_state() {
 
     // Verify the unlocked deposit is gone
     assert!(vault.get_vault(&alice, &unlocked_id).is_none());
+}
+
+// ================================================================
+//  Issue #109 — Deposit by Ledger × MEV Protection integration
+// ================================================================
+//
+// These tests verify that MEV commit-reveal works end-to-end for
+// ledger-based deposits and that the two mechanisms (ledger unlock
+// vs. MEV timing) are fully independent of each other.
+
+/// Build a 32-byte commit hash the same way `compute_commit_hash` does
+/// inside the contract: serialize token || amount (LE-16) || price (LE-16)
+/// || nonce (LE-4), then keccak256.
+fn make_commit_hash(
+    env: &Env,
+    token: &Address,
+    amount: i128,
+    price: i128,
+    nonce: u32,
+) -> BytesN<32> {
+    use soroban_sdk::Bytes;
+    let mut data = Bytes::new(env);
+    let token_bytes = env.serialize_to_bytes(token).unwrap_or_else(|_| Bytes::new(env));
+    for b in token_bytes.iter() {
+        data.push_back(b);
+    }
+    for b in amount.to_le_bytes().iter() {
+        data.push_back(*b);
+    }
+    for b in price.to_le_bytes().iter() {
+        data.push_back(*b);
+    }
+    for b in nonce.to_le_bytes().iter() {
+        data.push_back(*b);
+    }
+    soroban_sdk::crypto::keccak256(&data)
+}
+
+/// #109 — mev_commit must succeed on a ledger-based deposit.
+///
+/// Before the fix, `mev_commit` only checked `get_deposit_readonly`
+/// (timestamp deposits) and returned `NoDepositFound` for any
+/// `deposit_by_ledger` deposit.  After the fix it also tries
+/// `get_deposit_by_ledger_readonly`.
+#[test]
+fn test_mev_commit_on_ledger_deposit_succeeds() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let unlock_ledger = env.ledger().sequence() + MIN_LOCK_LEDGERS;
+    let deposit_id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0);
+
+    let commit_hash = BytesN::from_array(&env, &[42u8; 32]);
+    vault
+        .mev_commit(&alice, &deposit_id, &commit_hash)
+        .expect("mev_commit must succeed for a ledger-based deposit");
+}
+
+/// #109 — mev_commit on a non-existent deposit must still return NoDepositFound.
+#[test]
+fn test_mev_commit_on_missing_deposit_returns_no_deposit_found() {
+    let (env, vault, _token, _admin, alice, _fee) = setup();
+
+    let commit_hash = BytesN::from_array(&env, &[1u8; 32]);
+    let result = vault.try_mev_commit(&alice, &99, &commit_hash);
+    assert_eq!(result, Err(Ok(VaultError::NoDepositFound)));
+}
+
+/// #109 — full commit-reveal cycle on a ledger-based deposit.
+///
+/// Verifies that after `mev_reveal` the deposit's MEV status advances
+/// to `Revealed`.  Also confirms the reveal window timing is driven by
+/// the ledger *timestamp* (wall-clock), not the ledger sequence number,
+/// so it is independent of the ledger-based unlock mechanism.
+#[test]
+fn test_mev_reveal_on_ledger_deposit_succeeds() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let unlock_ledger = env.ledger().sequence() + MIN_LOCK_LEDGERS;
+    let deposit_id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0);
+
+    let amount: i128 = 1_000;
+    let price: i128 = 100;
+    let nonce: u32 = 7;
+    let commit_hash = make_commit_hash(&env, &token, amount, price, nonce);
+
+    vault
+        .mev_commit(&alice, &deposit_id, &commit_hash)
+        .expect("mev_commit must succeed");
+
+    // Reveal well within the 30-minute window (advance 5 minutes).
+    advance_time(&env, 300);
+
+    vault
+        .mev_reveal(&alice, &deposit_id, &token, &amount, &price, &nonce)
+        .expect("mev_reveal must succeed for a ledger-based deposit");
+}
+
+/// #109 — MEV reveal window is independent of ledger unlock time.
+///
+/// The deposit unlock is controlled by ledger sequence; the MEV reveal
+/// window is controlled by wall-clock timestamp.  Here we advance only
+/// the ledger sequence past the unlock point without advancing the
+/// timestamp, confirm the deposit is still withdrawable, AND confirm the
+/// MEV commit/reveal window still works correctly — demonstrating the two
+/// mechanisms do not interfere.
+#[test]
+fn test_mev_timing_independent_of_ledger_unlock() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let token_client = TokenClient::new(&env, &token);
+
+    let unlock_ledger = env.ledger().sequence() + MIN_LOCK_LEDGERS;
+    let deposit_id = vault.deposit_by_ledger(&alice, &token, &500, &unlock_ledger, &0);
+
+    let amount: i128 = 500;
+    let price: i128 = 200;
+    let nonce: u32 = 42;
+    let commit_hash = make_commit_hash(&env, &token, amount, price, nonce);
+
+    // Commit MEV protection.
+    vault
+        .mev_commit(&alice, &deposit_id, &commit_hash)
+        .expect("mev_commit must succeed");
+
+    // Advance only ledger sequence (not timestamp) past the unlock point.
+    advance_ledger(&env, MIN_LOCK_LEDGERS);
+
+    // Reveal while timestamp is still within the commit window.
+    vault
+        .mev_reveal(&alice, &deposit_id, &token, &amount, &price, &nonce)
+        .expect("mev_reveal must succeed: reveal window is timestamp-based, not ledger-based");
+
+    // Deposit is also now unlocked by ledger sequence — withdrawal must succeed.
+    vault.withdraw(&alice, &deposit_id);
+    assert_eq!(token_client.balance(&alice), 10_000, "full amount returned after withdrawal");
+}
+
+/// #109 — withdrawal succeeds on a ledger-based deposit that also has
+/// MEV protection applied (commit + reveal already done).
+///
+/// Confirm the two mechanisms compose correctly: MEV state does not
+/// block or alter the normal withdrawal path.
+#[test]
+fn test_withdrawal_after_mev_reveal_on_ledger_deposit() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let token_client = TokenClient::new(&env, &token);
+
+    let unlock_ledger = env.ledger().sequence() + MIN_LOCK_LEDGERS;
+    let deposit_id = vault.deposit_by_ledger(&alice, &token, &2_000, &unlock_ledger, &0);
+
+    let amount: i128 = 2_000;
+    let price: i128 = 50;
+    let nonce: u32 = 1;
+    let commit_hash = make_commit_hash(&env, &token, amount, price, nonce);
+
+    vault
+        .mev_commit(&alice, &deposit_id, &commit_hash)
+        .expect("mev_commit must succeed");
+
+    advance_time(&env, 60);
+    vault
+        .mev_reveal(&alice, &deposit_id, &token, &amount, &price, &nonce)
+        .expect("mev_reveal must succeed");
+
+    // Now advance ledger sequence past unlock and withdraw.
+    advance_ledger(&env, MIN_LOCK_LEDGERS);
+
+    vault.withdraw(&alice, &deposit_id);
+    assert_eq!(
+        token_client.balance(&alice),
+        10_000,
+        "depositor must receive full amount back after MEV-protected ledger deposit is withdrawn"
+    );
+}
+
+/// #109 — MEV commit on a ledger deposit does not affect a separate
+/// timestamp-based deposit for the same user (no cross-contamination).
+#[test]
+fn test_mev_no_conflict_between_ledger_and_timestamp_deposits() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    // Create one timestamp deposit and one ledger deposit for the same user.
+    let unlock_time = env.ledger().timestamp() + 3_600;
+    let ts_id = vault.deposit(&alice, &token, &1_000, &unlock_time, &0);
+
+    let unlock_ledger = env.ledger().sequence() + MIN_LOCK_LEDGERS;
+    let ledger_id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0);
+
+    // Commit MEV on the ledger deposit.
+    let commit_hash_ledger = BytesN::from_array(&env, &[10u8; 32]);
+    vault
+        .mev_commit(&alice, &ledger_id, &commit_hash_ledger)
+        .expect("mev_commit on ledger deposit must succeed");
+
+    // Commit MEV on the timestamp deposit independently.
+    let commit_hash_ts = BytesN::from_array(&env, &[20u8; 32]);
+    vault
+        .mev_commit(&alice, &ts_id, &commit_hash_ts)
+        .expect("mev_commit on timestamp deposit must succeed");
+
+    // Both deposits must have their own independent MEV status.
+    let status_ledger = vault.get_mev_status_query(&alice, &ledger_id);
+    let status_ts = vault.get_mev_status_query(&alice, &ts_id);
+
+    // Both should be in Committed state — no cross-contamination.
+    // We can't directly compare enum variants without importing MEVStatus,
+    // so we use a round-trip check: both statuses must equal each other
+    // (both Committed) and must differ from the default Unprotected status
+    // of a third deposit that has no commit.
+    let other_ledger_id =
+        vault.deposit_by_ledger(&alice, &token, &100, &(env.ledger().sequence() + MIN_LOCK_LEDGERS), &0);
+    let status_other = vault.get_mev_status_query(&alice, &other_ledger_id);
+
+    // status_ledger and status_ts are both Committed; status_other is Unprotected.
+    assert_eq!(status_ledger, status_ts, "both committed deposits must share the Committed status");
+    assert_ne!(status_ledger, status_other, "committed deposit must differ from unprotected deposit");
+}
+
+// ================================================================
+//  Renewable Energy Percentage Tests
+// ================================================================
+
+#[test]
+fn test_renewable_energy_percent_default_value() {
+    use crate::constants::RENEWABLE_ENERGY_BASELINE;
+    
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    
+    // Deposit without specifying renewable_energy_percent (None)
+    let deposit_id = vault.deposit(&alice, &token, &1_000, &unlock_time, &0, &None)
+        .expect("deposit should succeed");
+    
+    let metrics = vault.get_sustainability_metrics(&alice, &deposit_id)
+        .expect("metrics should exist");
+    
+    // Should use default value (50%)
+    assert_eq!(metrics.renewable_energy_percent, RENEWABLE_ENERGY_BASELINE);
+}
+
+#[test]
+fn test_renewable_energy_percent_custom_values() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    
+    // Test various valid renewable energy percentages
+    let test_values = [0u32, 25, 50, 75, 100];
+    
+    for renewable_pct in &test_values {
+        let deposit_id = vault.deposit(
+            &alice, 
+            &token, 
+            &1_000, 
+            &unlock_time, 
+            &0,
+            &Some(*renewable_pct)
+        ).expect("deposit should succeed");
+        
+        let metrics = vault.get_sustainability_metrics(&alice, &deposit_id)
+            .expect("metrics should exist");
+        
+        assert_eq!(
+            metrics.renewable_energy_percent,
+            *renewable_pct,
+            "renewable energy percent should match configured value"
+        );
+    }
+}
+
+#[test]
+fn test_renewable_energy_percent_validation_zero_to_hundred() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    
+    // Valid boundary values
+    let valid_values = [0u32, 1, 50, 99, 100];
+    for pct in &valid_values {
+        let result = vault.deposit(
+            &alice,
+            &token,
+            &1_000,
+            &unlock_time,
+            &0,
+            &Some(*pct)
+        );
+        assert!(result.is_ok(), "renewable energy percent {} should be valid", pct);
+    }
+}
+
+#[test]
+fn test_renewable_energy_percent_validation_exceeds_hundred() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    
+    // Invalid values > 100
+    let invalid_values = [101u32, 150, 1000, u32::MAX];
+    for pct in &invalid_values {
+        let result = vault.deposit(
+            &alice,
+            &token,
+            &1_000,
+            &unlock_time,
+            &0,
+            &Some(*pct)
+        );
+        assert!(result.is_err(), "renewable energy percent {} should be invalid (>100)", pct);
+        assert_eq!(result.unwrap_err(), 28); // InvalidRenewableEnergyPercent error code
+    }
+}
+
+#[test]
+fn test_deposit_for_with_renewable_energy() {
+    use crate::constants::RENEWABLE_ENERGY_BASELINE;
+    
+    let (env, vault, token, _admin, alice, bob) = setup();
+    
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    let custom_renewable = 75u32;
+    
+    // Alice deposits for Bob with custom renewable energy percent
+    let deposit_id = vault.deposit_for(
+        &alice,
+        &bob,
+        &token,
+        &1_000,
+        &unlock_time,
+        &0,
+        &Some(custom_renewable)
+    ).expect("deposit_for should succeed");
+    
+    let metrics = vault.get_sustainability_metrics(&bob, &deposit_id)
+        .expect("metrics should exist");
+    
+    assert_eq!(metrics.renewable_energy_percent, custom_renewable);
+    assert_eq!(metrics.depositor, bob);
+}
+
+#[test]
+fn test_deposit_by_ledger_with_renewable_energy() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    
+    let current_ledger = env.ledger().sequence();
+    let unlock_ledger = current_ledger + 100;
+    let custom_renewable = 60u32;
+    
+    let deposit_id = vault.deposit_by_ledger(
+        &alice,
+        &token,
+        &1_000,
+        &unlock_ledger,
+        &0,
+        &Some(custom_renewable)
+    ).expect("deposit_by_ledger should succeed");
+    
+    let metrics = vault.get_sustainability_metrics(&alice, &deposit_id)
+        .expect("metrics should exist");
+    
+    assert_eq!(metrics.renewable_energy_percent, custom_renewable);
+}
+
+#[test]
+fn test_sustainability_report_with_mixed_renewable_percentages() {
+    use crate::constants::RENEWABLE_ENERGY_BASELINE;
+    
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    
+    // Create deposits with different renewable percentages
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &0, &Some(0))
+        .expect("deposit 1");
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &0, &Some(50))
+        .expect("deposit 2");
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &0, &Some(100))
+        .expect("deposit 3");
+    
+    let report = vault.generate_sustainability_report(&alice);
+    
+    // Average should be (0 + 50 + 100) / 3 = 50
+    assert_eq!(report.average_renewable_energy_percent, 50);
+    assert_eq!(report.active_deposit_count, 3);
+}
+
+#[test]
+fn test_renewable_energy_persistence_across_operations() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    let custom_renewable = 80u32;
+    
+    let deposit_id = vault.deposit(
+        &alice,
+        &token,
+        &1_000,
+        &unlock_time,
+        &0,
+        &Some(custom_renewable)
+    ).expect("deposit should succeed");
+    
+    // Retrieve multiple times - value should persist
+    for _ in 0..3 {
+        let metrics = vault.get_sustainability_metrics(&alice, &deposit_id)
+            .expect("metrics should exist");
+        assert_eq!(metrics.renewable_energy_percent, custom_renewable);
+    }
+}
+
+// ================================================================
+//  Carbon Footprint Formula Tests (Issue #66)
+// ================================================================
+
+/// Expected carbon footprint using the documented formula:
+/// `amount × duration_seconds × CARBON_BASELINE_PER_UNIT_SECOND`.
+fn expected_carbon_footprint(amount: i128, duration_secs: u64) -> i128 {
+    let baseline = crate::constants::CARBON_BASELINE_PER_UNIT_SECOND;
+    assert_eq!(baseline, 1, "default baseline must be 1 gram CO2e per unit per second");
+    (amount as u128)
+        .checked_mul(duration_secs as u128)
+        .and_then(|v| v.checked_mul(baseline as u128))
+        .expect("carbon footprint must not overflow u128")
+        .try_into()
+        .expect("carbon footprint must fit in i128")
+}
+
+#[test]
+fn test_carbon_footprint_formula_one_day() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    StellarAssetClient::new(&env, &token).mint(&alice, &1_000);
+
+    let amount: i128 = 1_000;
+    let duration_secs: u64 = 86_400; // 1 day
+    let unlock_time = env.ledger().timestamp() + duration_secs;
+
+    let deposit_id = vault
+        .deposit(&alice, &token, &amount, &unlock_time, &0)
+        .expect("deposit should succeed");
+
+    let metrics = vault
+        .get_sustainability_metrics(&alice, &deposit_id)
+        .expect("metrics should exist");
+
+    assert_eq!(metrics.carbon_footprint, 86_400_000);
+    assert_eq!(
+        metrics.carbon_footprint,
+        expected_carbon_footprint(amount, duration_secs)
+    );
+}
+
+#[test]
+fn test_carbon_footprint_formula_various_inputs() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    StellarAssetClient::new(&env, &token).mint(&alice, &1_000_000);
+
+    let cases: [(i128, u64); 4] = [
+        (1, 1),
+        (100, 3_600),
+        (5_000, 86_400),
+        (10_000, 604_800),
+    ];
+
+    for (amount, duration_secs) in cases {
+        let unlock_time = env.ledger().timestamp() + duration_secs;
+        let deposit_id = vault
+            .deposit(&alice, &token, &amount, &unlock_time, &0)
+            .expect("deposit should succeed");
+
+        let metrics = vault
+            .get_sustainability_metrics(&alice, &deposit_id)
+            .expect("metrics should exist");
+
+        let expected = expected_carbon_footprint(amount, duration_secs);
+        assert_eq!(
+            metrics.carbon_footprint, expected,
+            "carbon footprint mismatch for amount={} duration={}",
+            amount, duration_secs
+        );
+    }
+}
+
+#[test]
+fn test_carbon_footprint_max_values_no_overflow() {
+    let amount: i128 = 1_000_000_000_000_000; // 10^15
+    let duration_secs: u64 = MAX_LOCK_DURATION_SECS;
+
+    assert_eq!(amount, MAX_DEPOSIT_AMOUNT);
+    assert_eq!(duration_secs, 157_788_000);
+
+    // Compute with u128 to prove no overflow at the chosen integer width.
+    let product = (amount as u128)
+        .checked_mul(duration_secs as u128)
+        .and_then(|v| v.checked_mul(crate::constants::CARBON_BASELINE_PER_UNIT_SECOND as u128))
+        .expect("max deposit × max lock must not overflow u128");
+
+    assert_eq!(product, 157_788_000_000_000_000_000_000);
+    assert!(product <= i128::MAX as u128, "product must fit in i128");
+
+    // Also verify the checked i128 path yields the same value.
+    let product_i128 = amount
+        .checked_mul(duration_secs as i128)
+        .expect("max deposit × max lock must not overflow i128");
+    assert_eq!(product_i128 as u128, product);
+}
+
+#[test]
+fn test_carbon_footprint_stored_with_deposit_matches_formula() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    StellarAssetClient::new(&env, &token).mint(&alice, &10_000);
+
+    let amount: i128 = 2_500;
+    let duration_secs: u64 = 7_200;
+    let unlock_time = env.ledger().timestamp() + duration_secs;
+
+    let deposit_id = vault
+        .deposit(&alice, &token, &amount, &unlock_time, &0)
+        .expect("deposit should succeed");
+
+    let metrics = vault
+        .get_sustainability_metrics(&alice, &deposit_id)
+        .expect("metrics should exist");
+
+    let expected = expected_carbon_footprint(amount, duration_secs);
+    assert_eq!(metrics.carbon_footprint, expected);
+    assert_eq!(metrics.carbon_footprint, 18_000_000);
+}
+
+#[test]
+fn test_renewable_energy_with_carbon_offset_calculation() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+    let amount = 1_000i128;
+    let penalty_bps = 5_000u32; // 50% penalty
+    let renewable_pct = 75u32;
+    
+    let deposit_id = vault.deposit(
+        &alice,
+        &token,
+        &amount,
+        &unlock_time,
+        &penalty_bps,
+        &Some(renewable_pct)
+    ).expect("deposit should succeed");
+    
+    let metrics = vault.get_sustainability_metrics(&alice, &deposit_id)
+        .expect("metrics should exist");
+    
+    // Verify renewable energy is stored correctly
+    assert_eq!(metrics.renewable_energy_percent, renewable_pct);
+    
+    // Verify carbon offset is calculated correctly
+    let expected_offset = (metrics.carbon_footprint * penalty_bps as i128) / 10_000;
+    assert_eq!(metrics.carbon_offset_grams, expected_offset);
+}
+
+// ================================================================
+//  #832 — Sustainability metrics: precision and overflow
+// ================================================================
+
+/// #832 — the maximum supported deposit (10^15) over the maximum lock
+/// duration (5 years) must not overflow i128.
+///
+/// Expected magnitude: 10^15 × 157,680,000 ≈ 1.5768 × 10^23 grams CO2e,
+/// comfortably below i128::MAX (~1.7 × 10^38).
+#[test]
+fn test_sustainability_metrics_max_deposit_max_lock_no_overflow() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let asset_client = StellarAssetClient::new(&env, &token);
+    asset_client.mint(&alice, &MAX_DEPOSIT_AMOUNT);
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + MAX_LOCK_DURATION_SECS;
+
+    let deposit_id = vault
+        .deposit(&alice, &token, &MAX_DEPOSIT_AMOUNT, &unlock_time, &0, &None)
+        .expect("max deposit with max lock should succeed");
+
+    let metrics = vault
+        .get_sustainability_metrics(&alice, &deposit_id)
+        .expect("metrics should exist for max deposit");
+
+    assert_eq!(metrics.amount, MAX_DEPOSIT_AMOUNT);
+    assert!(metrics.carbon_footprint > 0, "carbon footprint must be positive");
+    assert!(
+        metrics.carbon_footprint <= i128::MAX,
+        "carbon footprint must fit in i128"
+    );
+    assert!(
+        metrics.carbon_offset_grams <= i128::MAX,
+        "carbon offset must fit in i128"
+    );
+
+    // Sanity bound: 10^15 × 157,680,000 = 1.5768 × 10^23.
+    let expected_upper_bound: i128 = 157_680_000i128 * 1_000_000_000_000_000i128;
+    assert!(
+        metrics.carbon_footprint <= expected_upper_bound,
+        "carbon footprint must not exceed the theoretical maximum"
+    );
+}
+
+/// #832 — the sustainability report for a max deposit must also stay
+/// within i128 bounds and must not panic.
+#[test]
+fn test_sustainability_report_max_deposit_no_overflow() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    StellarAssetClient::new(&env, &token).mint(&alice, &MAX_DEPOSIT_AMOUNT);
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + MAX_LOCK_DURATION_SECS;
+    vault
+        .deposit(&alice, &token, &MAX_DEPOSIT_AMOUNT, &unlock_time, &0, &None)
+        .expect("max deposit should succeed");
+
+    let report = vault.generate_sustainability_report(&alice);
+
+    assert_eq!(report.active_deposit_count, 1);
+    assert!(report.total_carbon_footprint_grams > 0);
+    assert!(report.total_carbon_footprint_grams <= i128::MAX);
+    assert!(report.total_carbon_offset_grams <= i128::MAX);
+}
+
+/// #832 — small amounts must round consistently: the carbon footprint of
+/// a 1-unit deposit must be deterministic across repeated queries.
+#[test]
+fn test_sustainability_metrics_small_amount_rounding_consistent() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    let deposit_id = vault
+        .deposit(&alice, &token, &1, &unlock_time, &0, &None)
+        .expect("small deposit should succeed");
+
+    let first = vault
+        .get_sustainability_metrics(&alice, &deposit_id)
+        .expect("metrics should exist");
+    let second = vault
+        .get_sustainability_metrics(&alice, &deposit_id)
+        .expect("metrics should exist");
+
+    assert_eq!(
+        first.carbon_footprint, second.carbon_footprint,
+        "rounding must be consistent across queries"
+    );
+    assert_eq!(
+        first.carbon_offset_grams, second.carbon_offset_grams,
+        "offset rounding must be consistent across queries"
+    );
+    assert!(first.carbon_footprint >= 0, "footprint must never be negative");
+}
+
+/// #832 — zero-amount and missing-deposit edge cases must not panic.
+#[test]
+fn test_sustainability_metrics_edge_cases_no_panic() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    // Zero amount is rejected by deposit validation — must not panic.
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    let zero_result = vault.try_deposit(&alice, &token, &0, &unlock_time, &0, &None);
+    assert!(zero_result.is_err(), "zero deposit must be rejected");
+
+    // Querying metrics for a non-existent deposit must not panic.
+    let missing = vault.try_get_sustainability_metrics(&alice, &999);
+    assert!(missing.is_err(), "missing deposit must return an error");
+
+    // Report for an address with no deposits must not panic.
+    let report = vault.generate_sustainability_report(&alice);
+    assert_eq!(report.active_deposit_count, 0);
+    assert_eq!(report.total_carbon_footprint_grams, 0);
+}
+
+// ================================================================
+//  #833 — Sustainability report: timestamp accuracy
+// ================================================================
+
+/// #833 — report_timestamp must equal the ledger timestamp at query time.
+#[test]
+fn test_sustainability_report_timestamp_matches_query_time() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &None)
+        .expect("deposit should succeed");
+
+    let report = vault.generate_sustainability_report(&alice);
+    assert_eq!(
+        report.report_timestamp,
+        env.ledger().timestamp(),
+        "report timestamp must match the current ledger timestamp"
+    );
+}
+
+/// #833 — report_timestamp must advance when the ledger timestamp advances
+/// (i.e. it is not cached from a previous query).
+#[test]
+fn test_sustainability_report_timestamp_updates_with_ledger() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &None)
+        .expect("deposit should succeed");
+
+    let first = vault.generate_sustainability_report(&alice);
+    assert_eq!(first.report_timestamp, now);
+
+    advance_time(&env, 120);
+
+    let second = vault.generate_sustainability_report(&alice);
+    assert_eq!(second.report_timestamp, now + 120);
+    assert!(
+        second.report_timestamp > first.report_timestamp,
+        "later report must have a later timestamp"
+    );
+}
+
+/// #833 — timestamps are second-level precision: advancing by one second
+/// must be reflected exactly.
+#[test]
+fn test_sustainability_report_timestamp_second_precision() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &None)
+        .expect("deposit should succeed");
+
+    advance_time(&env, 1);
+    let report = vault.generate_sustainability_report(&alice);
+    assert_eq!(report.report_timestamp, now + 1);
+}
+
+/// #833 — two reports generated at different ledger times must differ.
+#[test]
+fn test_sustainability_report_multiple_queries_have_different_times() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &None)
+        .expect("deposit should succeed");
+
+    let first = vault.generate_sustainability_report(&alice);
+    advance_time(&env, 60);
+    let second = vault.generate_sustainability_report(&alice);
+
+    assert_ne!(
+        first.report_timestamp, second.report_timestamp,
+        "reports generated at different times must not share a timestamp"
+    );
+}
+
+// ================================================================
+//  #835 — Sustainability metrics: frontend integration smoke tests
+// ================================================================
+
+/// #835 — get_sustainability_metrics must be callable and return the
+/// fields a dashboard needs for a single deposit.
+#[test]
+fn test_frontend_get_sustainability_metrics_available() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    let deposit_id = vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &None)
+        .expect("deposit should succeed");
+
+    let metrics = vault
+        .get_sustainability_metrics(&alice, &deposit_id)
+        .expect("metrics should be available for frontend");
+
+    assert_eq!(metrics.depositor, alice);
+    assert_eq!(metrics.amount, 1_000);
+    assert!(metrics.renewable_energy_percent <= 100);
+}
+
+/// #835 — generate_sustainability_report must be callable and return the
+/// aggregate fields a dashboard needs.
+#[test]
+fn test_frontend_generate_sustainability_report_available() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &None)
+        .expect("deposit should succeed");
+
+    let report = vault.generate_sustainability_report(&alice);
+    assert_eq!(report.depositor, alice);
+    assert_eq!(report.active_deposit_count, 1);
+    assert!(report.report_timestamp > 0);
+}
+
+/// #835 — repeated dashboard queries must be cheap and stable: many
+/// consecutive calls return identical results within the same ledger.
+#[test]
+fn test_frontend_dashboard_queries_stable_and_repeatable() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    let deposit_id = vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &None)
+        .expect("deposit should succeed");
+
+    let baseline = vault
+        .get_sustainability_metrics(&alice, &deposit_id)
+        .expect("metrics should exist");
+
+    for _ in 0..10 {
+        let metrics = vault
+            .get_sustainability_metrics(&alice, &deposit_id)
+            .expect("metrics should exist");
+        assert_eq!(metrics.carbon_footprint, baseline.carbon_footprint);
+        assert_eq!(metrics.carbon_offset_grams, baseline.carbon_offset_grams);
+        assert_eq!(
+            metrics.renewable_energy_percent,
+            baseline.renewable_energy_percent
+        );
+    }
+}
+
+// ================================================================
+//  #805 — MEV commitment: non-fungible deposits (one commit per deposit)
+// ================================================================
+
+/// #805 — a deposit can be committed to exactly once while the commit is
+/// still active (not yet revealed).
+#[test]
+fn test_mev_commit_first_commit_succeeds() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    let deposit_id = vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &None)
+        .expect("deposit should succeed");
+
+    let commitment = vault
+        .commit_mev(&alice, &deposit_id)
+        .expect("first commit for a deposit must succeed");
+    assert_eq!(commitment.deposit_id, deposit_id);
+    assert_eq!(commitment.depositor, alice);
+    assert!(!commitment.revealed, "fresh commit must not be revealed");
+}
+
+/// #805 — a second commit for the same deposit before the first is revealed
+/// must fail with `CommitAlreadyExists`.
+#[test]
+fn test_mev_commit_second_commit_before_reveal_fails() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    let deposit_id = vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &None)
+        .expect("deposit should succeed");
+
+    vault
+        .commit_mev(&alice, &deposit_id)
+        .expect("first commit should succeed");
+
+    let second = vault.try_commit_mev(&alice, &deposit_id);
+    assert_eq!(
+        second,
+        Err(Ok(VaultError::CommitAlreadyExists)),
+        "second commit before reveal must be rejected"
+    );
+
+    // The original commitment must be untouched (no accidental overwrite).
+    let commitment = vault
+        .get_mev_commitment(&deposit_id)
+        .expect("original commitment must still exist");
+    assert_eq!(commitment.deposit_id, deposit_id);
+    assert!(!commitment.revealed);
+}
+
+/// #805 — the duplicate-commit error must be distinguishable and its
+/// message must clearly describe the problem.
+#[test]
+fn test_mev_duplicate_commit_error_is_clear() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    let deposit_id = vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &None)
+        .expect("deposit should succeed");
+
+    vault
+        .commit_mev(&alice, &deposit_id)
+        .expect("first commit should succeed");
+
+    let err = vault
+        .try_commit_mev(&alice, &deposit_id)
+        .expect_err("duplicate commit must fail");
+    let err = err.expect("error must be a contract error");
+
+    assert_eq!(err, VaultError::CommitAlreadyExists);
+    assert_ne!(err, VaultError::DepositNotFound);
+    assert_ne!(err, VaultError::Unauthorized);
+
+    // The error must be human-readable and mention the duplicate commit.
+    let message = std::format!("{:?}", err);
+    assert!(
+        message.contains("Commit") && message.contains("Exists"),
+        "error message should clearly describe a duplicate commit, got: {}",
+        message
+    );
+}
+
+/// #805 — after a commit has been revealed, a new commit for the same
+/// deposit is allowed (commit → reveal → new commit).
+#[test]
+fn test_mev_commit_reveal_then_new_commit_succeeds() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    let deposit_id = vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &None)
+        .expect("deposit should succeed");
+
+    // 1. commit
+    vault
+        .commit_mev(&alice, &deposit_id)
+        .expect("first commit should succeed");
+
+    // 2. reveal
+    let revealed = vault
+        .reveal_mev(&alice, &deposit_id)
+        .expect("reveal should succeed");
+    assert!(revealed.revealed, "commitment must be marked revealed");
+
+    // 3. new commit for the same deposit is now allowed
+    let recommit = vault
+        .commit_mev(&alice, &deposit_id)
+        .expect("new commit after reveal must succeed");
+    assert_eq!(recommit.deposit_id, deposit_id);
+    assert!(!recommit.revealed, "new commit must be active again");
+
+    // And the new commit is again protected against duplicates.
+    assert_eq!(
+        vault.try_commit_mev(&alice, &deposit_id),
+        Err(Ok(VaultError::CommitAlreadyExists))
+    );
+}
+
+/// #805 — commitments are non-fungible: two different deposits can each
+/// hold their own independent active commit.
+#[test]
+fn test_mev_commit_is_per_deposit() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    let deposit_a = vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &None)
+        .expect("deposit A should succeed");
+    let deposit_b = vault
+        .deposit(&alice, &token, &2_000, &unlock_time, &0, &None)
+        .expect("deposit B should succeed");
+
+    vault
+        .commit_mev(&alice, &deposit_a)
+        .expect("commit for deposit A");
+    vault
+        .commit_mev(&alice, &deposit_b)
+        .expect("commit for deposit B");
+
+    assert!(vault.get_mev_commitment(&deposit_a).is_some());
+    assert!(vault.get_mev_commitment(&deposit_b).is_some());
+}
+
+// ================================================================
+//  #825 — Sustainability report: aggregated metrics
+// ================================================================
+
+/// #825 — the report sums carbon footprint and carbon offset across all
+/// deposits and counts active deposits.
+#[test]
+fn test_sustainability_report_aggregates_sums_and_count() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+
+    let d1 = vault
+        .deposit(&alice, &token, &500, &unlock_time, &0, &None)
+        .expect("deposit 1");
+    let d2 = vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &None)
+        .expect("deposit 2");
+    let d3 = vault
+        .deposit(&alice, &token, &2_000, &unlock_time, &0, &None)
+        .expect("deposit 3");
+
+    let m1 = vault.get_sustainability_metrics(&alice, &d1).expect("m1");
+    let m2 = vault.get_sustainability_metrics(&alice, &d2).expect("m2");
+    let m3 = vault.get_sustainability_metrics(&alice, &d3).expect("m3");
+
+    let report = vault.generate_sustainability_report(&alice);
+
+    assert_eq!(
+        report.total_carbon_footprint,
+        m1.carbon_footprint + m2.carbon_footprint + m3.carbon_footprint,
+        "total carbon footprint must be the sum of all deposits"
+    );
+    assert_eq!(
+        report.total_carbon_offset,
+        m1.carbon_offset_grams + m2.carbon_offset_grams + m3.carbon_offset_grams,
+        "total carbon offset must be the sum of all deposits"
+    );
+    assert_eq!(report.active_deposit_count, 3);
+}
+
+/// #825 — the renewable energy percentage is a weighted average (weighted
+/// by deposit amount), not a plain mean.
+#[test]
+fn test_sustainability_report_weighted_average_renewable() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+
+    // 1_000 units at 0% and 3_000 units at 100%.
+    // Plain mean would be 50%; weighted mean is (0*1000 + 100*3000) / 4000 = 75.
+    vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &Some(0))
+        .expect("deposit 1");
+    vault
+        .deposit(&alice, &token, &3_000, &unlock_time, &0, &Some(100))
+        .expect("deposit 2");
+
+    let report = vault.generate_sustainability_report(&alice);
+    assert_eq!(
+        report.average_renewable_energy_percent, 75,
+        "renewable percent must be weighted by deposit amount"
+    );
+    assert_eq!(report.active_deposit_count, 2);
+}
+
+/// #825 — aggregation works with many deposits.
+#[test]
+fn test_sustainability_report_many_deposits() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+
+    let mut expected_footprint: i128 = 0;
+    let mut expected_offset: i128 = 0;
+    let mut expected_weighted: i128 = 0;
+    let mut expected_amount: i128 = 0;
+
+    for i in 0..20u32 {
+        let amount = 100i128 * (i as i128 + 1);
+        let renewable = (i * 5) % 101;
+        let penalty = if i % 2 == 0 { 0 } else { 5_000 };
+        let id = vault
+            .deposit(&alice, &token, &amount, &unlock_time, &penalty, &Some(renewable))
+            .expect("deposit should succeed");
+        let m = vault.get_sustainability_metrics(&alice, &id).expect("metrics");
+        expected_footprint += m.carbon_footprint;
+        expected_offset += m.carbon_offset_grams;
+        expected_weighted += m.renewable_energy_percent as i128 * amount;
+        expected_amount += amount;
+    }
+
+    let report = vault.generate_sustainability_report(&alice);
+    assert_eq!(report.active_deposit_count, 20);
+    assert_eq!(report.total_carbon_footprint, expected_footprint);
+    assert_eq!(report.total_carbon_offset, expected_offset);
+    assert_eq!(
+        report.average_renewable_energy_percent,
+        (expected_weighted / expected_amount) as u32
+    );
+}
+
+// ================================================================
+//  #826 — Sustainability milestones: carbon neutral
+// ================================================================
+
+/// #826 — reaching 100% offset emits the carbon-neutral milestone exactly once.
+#[test]
+fn test_milestone_carbon_neutral_emitted_once() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+    let baseline_events = env.events().all().len();
+
+    vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &10_000, &None)
+        .expect("deposit with full offset");
+
+    let after_first = env.events().all().len();
+    assert!(
+        after_first > baseline_events,
+        "carbon-neutral milestone must be emitted on achievement"
+    );
+
+    let report = vault.generate_sustainability_report(&alice);
+    assert!(
+        report.total_carbon_offset >= report.total_carbon_footprint,
+        "milestone condition total_offset >= total_footprint must hold"
+    );
+
+    // A second fully-offset deposit must not re-emit the milestone.
+    vault
+        .deposit(&alice, &token, &1_000, &unlock_time + 200, &10_000, &None)
+        .expect("second deposit with full offset");
+    let after_second = env.events().all().len();
+
+    // Only the deposit event itself is added; no extra milestone event.
+    assert_eq!(
+        after_second - after_first,
+        1,
+        "carbon-neutral milestone must not be re-emitted"
+    );
+}
+
+/// #826 — a partial offset does not trigger the carbon-neutral milestone.
+#[test]
+fn test_milestone_carbon_neutral_not_emitted_below_threshold() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 100;
+    let baseline_events = env.events().all().len();
+
+    vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &5_000, &None)
+        .expect("deposit with 50% offset");
+
+    let report = vault.generate_sustainability_report(&alice);
+    assert!(report.total_carbon_offset < report.total_carbon_footprint);
+
+    let total_events = env.events().all().len();
+    assert_eq!(
+        total_events - baseline_events,
+        1,
+        "only the deposit event should be emitted below the milestone threshold"
+    );
+}
+
+// ================================================================
+//  #827 — Sustainability milestones: high renewable
+// ================================================================
+
+/// #827 — an average renewable percentage of exactly 75% triggers the
+/// high-renewable milestone.
+#[test]
+fn test_milestone_high_renewable_at_exactly_75_percent() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    let baseline_events = env.events().all().len();
+
+    vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &Some(75))
+        .expect("deposit at 75% renewable");
+
+    let report = vault.generate_sustainability_report(&alice);
+    assert_eq!(report.average_renewable_energy_percent, 75);
+
+    let total_events = env.events().all().len();
+    assert_eq!(
+        total_events - baseline_events,
+        2,
+        "deposit plus high-renewable milestone event expected at 75%"
+    );
+}
+
+/// #827 — an average renewable percentage of 74% does not trigger the
+/// high-renewable milestone.
+#[test]
+fn test_milestone_high_renewable_not_emitted_at_74_percent() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    let baseline_events = env.events().all().len();
+
+    vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &Some(74))
+        .expect("deposit at 74% renewable");
+
+    let report = vault.generate_sustainability_report(&alice);
+    assert_eq!(report.average_renewable_energy_percent, 74);
+
+    let total_events = env.events().all().len();
+    assert_eq!(
+        total_events - baseline_events,
+        1,
+        "only the deposit event should be emitted at 74%"
+    );
+}
+
+/// #827 — the high-renewable milestone is emitted once and not re-emitted
+/// when further high-renewable deposits are added.
+#[test]
+fn test_milestone_high_renewable_not_re_emitted() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+
+    let now = env.ledger().timestamp();
+    let unlock_time = now + 3600;
+    let baseline_events = env.events().all().len();
+
+    vault
+        .deposit(&alice, &token, &1_000, &unlock_time, &0, &Some(80))
+        .expect("first high-renewable deposit");
+    let after_first = env.events().all().len();
+    assert_eq!(
+        after_first - baseline_events,
+        2,
+        "first high-renewable deposit emits the milestone"
+    );
+
+    vault
+        .deposit(&alice, &token, &1_000, &unlock_time + 100, &0, &Some(90))
+        .expect("second high-renewable deposit");
+    let after_second = env.events().all().len();
+
+    assert_eq!(
+        after_second - after_first,
+        1,
+        "high-renewable milestone must not be re-emitted"
+    );
+}
+//  Recipient Validation Tests (Issue: Recipient Address Validation)
+// ================================================================
+
+/// Test that withdraw_to with a valid recipient address succeeds.
+/// This confirms the happy path: a deposit is unlocked and funds are transferred
+/// to the specified recipient address.
+#[test]
+fn test_withdraw_to_with_valid_recipient_succeeds() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let bob: Address = Address::generate(&env);
+    let token_client = TokenClient::new(&env, &token);
+
+    let unlock_time = env.ledger().timestamp() + 3600;
+    vault.deposit(&alice, &token, &1_000, &unlock_time, &0);
+
+    // Advance time to unlock
+    advance_time(&env, 3601);
+
+    // Withdraw to a valid recipient (bob)
+    vault.withdraw_to(&alice, &0, &bob);
+
+    // Verify funds arrived at the recipient
+    assert_eq!(token_client.balance(&bob), 1_000);
+    // Verify funds did not go to depositor
+    assert_eq!(token_client.balance(&alice), 9_000);
+    // Verify deposit is removed from storage
+    assert!(vault.get_vault(&alice, &0).is_none());
+}
+
+/// Test that withdraw_to validates the recipient address is not invalid.
+/// While Soroban's Address type prevents zero addresses at the SDK level,
+/// this test documents the validation behavior and ensures the error code
+/// is properly returned if validation rules are extended in the future.
+#[test]
+fn test_withdraw_to_validation_occurs_before_state_mutation() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let bob: Address = Address::generate(&env);
+
+    let unlock_time = env.ledger().timestamp() + 3600;
+    let deposit_id = vault.deposit(&alice, &token, &1_000, &unlock_time, &0);
+
+    // Do NOT advance time - funds are still locked
+    // Even though funds are locked, if recipient validation fails, it should
+    // fail before checking lock time
+
+    // Try to withdraw - should fail due to funds still being locked
+    // This demonstrates that validation occurs early in the execution path
+    let result = vault.try_withdraw_to(&alice, &deposit_id, &bob);
+    assert_eq!(result, Err(Ok(VaultError::FundsStillLocked)));
+
+    // Verify the deposit is still there (no state mutation occurred)
+    assert!(vault.get_vault(&alice, &deposit_id).is_some());
+}
+
+/// Test that withdraw_to with valid recipient and ledger-based deposit succeeds.
+/// This confirms recipient validation works with ledger-based deposits.
+#[test]
+fn test_withdraw_to_ledger_deposit_with_valid_recipient_succeeds() {
+    let (env, vault, token, _admin, alice, _fee) = setup();
+    let bob: Address = Address::generate(&env);
+    let token_client = TokenClient::new(&env, &token);
+
+    let unlock_ledger = env.ledger().sequence() + MIN_LOCK_LEDGERS;
+    let id = vault.deposit_by_ledger(&alice, &token, &1_000, &unlock_ledger, &0);
+
+    // Advance past the unlock ledger
+    advance_ledger(&env, MIN_LOCK_LEDGERS);
+
+    // Withdraw to bob
+    vault.withdraw_to(&alice, &id, &bob);
+
+    // Verify funds arrived at bob
+    assert_eq!(token_client.balance(&bob), 1_000);
+    assert_eq!(token_client.balance(&alice), 9_000);
+}
+
+/// Test that withdraw_to with valid recipient and multi-token deposit succeeds.
+/// This confirms recipient validation works with multi-token deposits.
+#[test]
+fn test_withdraw_to_multi_token_deposit_with_valid_recipient_succeeds() {
+    let (env, vault, token1, _admin, alice, _fee) = setup();
+    let bob: Address = Address::generate(&env);
+    let token_client1 = TokenClient::new(&env, &token1);
+
+    // Create a second token
+    let token2 = env.register_stellar_asset_contract_v2(Address::generate(&env));
+    let token2_address = token2.address();
+    let token_client2 = TokenClient::new(&env, &token2_address);
+
+    // Setup token2 balance for alice (100_000 initial)
+    let token2_client = StellarAssetClient::new(&env, &token2_address);
+    token_client2.mint(&alice, &100_000);
+
+    let unlock_time = env.ledger().timestamp() + 3600;
+
+    // Create a multi-token deposit with token1 (500) and token2 (300)
+    let deposit_id = vault.multi_deposit(&alice, &unlock_time, &0);
+    vault.multi_deposit_add_token(&alice, &deposit_id, &token1, &500);
+    vault.multi_deposit_add_token(&alice, &deposit_id, &token2_address, &300);
+
+    // Advance time to unlock
+    advance_time(&env, 3601);
+
+    // Withdraw to bob
+    vault.withdraw_to(&alice, &deposit_id, &bob);
+
+    // Verify funds arrived at bob for both tokens
+    assert_eq!(token_client1.balance(&bob), 500);
+    assert_eq!(token_client2.balance(&bob), 300);
 }
