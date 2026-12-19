@@ -44,7 +44,7 @@ export interface WalletInfo {
 }
 
 /** Tab pages */
-export type PageTab = 'dashboard' | 'deposit' | 'withdraw' | 'yield' | 'settings' | 'admin'
+export type PageTab = 'dashboard' | 'deposit' | 'withdraw' | 'yield' | 'settings' | 'admin' | 'analytics'
 
 export type RecoveryContactType = 'email' | 'wallet'
 

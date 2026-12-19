@@ -88,12 +88,12 @@ services:
         echo "==> Writing frontend/.env..."
         mkdir -p /app/frontend
         cat > /app/frontend/.env <<ENVEOF
-VITE_CONTRACT_ID=$$CONTRACT_ID
-VITE_NETWORK_PASSPHRASE=$$STELLAR_NETWORK_PASSPHRASE
-VITE_RPC_URL=http://localhost:8000
-VITE_HORIZON_URL=http://localhost:8000
-VITE_EXPLORER_URL=
-ENVEOF
+        VITE_CONTRACT_ID=$$CONTRACT_ID
+        VITE_NETWORK_PASSPHRASE=$$STELLAR_NETWORK_PASSPHRASE
+        VITE_RPC_URL=http://localhost:8000
+        VITE_HORIZON_URL=http://localhost:8000
+        VITE_EXPLORER_URL=
+        ENVEOF
 
         echo "    Contract ID written to frontend/.env"
         echo ""
@@ -109,6 +109,20 @@ ENVEOF
     networks:
       - safe-haven-net
 
+  # ── Independently deployable business metrics service ────
+  metrics-service:
+    build:
+      context: .
+      dockerfile: services/metrics-service/Dockerfile
+    container_name: safe-haven-metrics
+    ports:
+      - "8180:8180"
+    environment:
+      PORT: "8180"
+      CORS_ORIGIN: "http://localhost:5173"
+    networks:
+      - safe-haven-net
+
   # ── Frontend dev server ────────────────────────────────────
   frontend:
     image: node:20-slim
@@ -117,6 +131,8 @@ ENVEOF
     depends_on:
       setup:
         condition: service_completed_successfully
+      metrics-service:
+        condition: service_started
     ports:
       - "5173:5173"
     environment:
@@ -125,6 +141,7 @@ ENVEOF
       VITE_RPC_URL: "http://localhost:8000"
       VITE_HORIZON_URL: "http://localhost:8000"
       VITE_EXPLORER_URL: ""
+      VITE_METRICS_API_URL: "http://localhost:8180"
     volumes:
       - ./frontend:/app
       - /app/node_modules

@@ -15,6 +15,7 @@ import { YieldDashboard } from './pages/YieldDashboard'
 import { SettingsPage } from './pages/SettingsPage'
 import { AdminPage } from './pages/AdminPage'
 import { ContractExplorer } from './pages/ContractExplorer'
+import { AnalyticsDashboard } from './pages/AnalyticsDashboard'
 import type { PageTab } from './types'
 
 // Re-export ContractInfo shape so pages can import it from App
@@ -60,6 +61,7 @@ function AppInner() {
               {activeTab === 'yield'     && 'Yield Dashboard'}
               {activeTab === 'settings'  && 'Settings'}
               {activeTab === 'admin'     && 'Admin Panel'}
+              {activeTab === 'analytics' && 'Business Analytics'}
               {activeTab === 'logs'      && 'Contract Operations Log'}
             </h1>
             <p className="text-xs md:text-sm text-slate-400 mt-0.5">
@@ -69,6 +71,7 @@ function AppInner() {
               {activeTab === 'yield'     && 'Track your compound interest earnings'}
               {activeTab === 'settings'  && 'Manage recovery contacts and account protection'}
               {activeTab === 'admin'     && 'Contract administration controls'}
+              {activeTab === 'analytics' && 'Business metrics and aggregate behavior forecasts'}
               {activeTab === 'logs'      && 'Track all contract operations and transactions'}
             </p>
           </div>
@@ -96,6 +99,9 @@ function AppInner() {
         )}
         {activeTab === 'admin' && (
           <AdminPage contractInfo={contractInfo} onContractInfoRefresh={contractInfo.refresh} />
+        )}
+        {activeTab === 'analytics' && (
+          <AnalyticsDashboard />
         )}
       </main>
 

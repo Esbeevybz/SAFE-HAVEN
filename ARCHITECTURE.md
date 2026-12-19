@@ -13,7 +13,7 @@ deployed independently.
 | --- | --- | --- | --- |
 | `api-gateway` | Edge | Request routing, auth, rate limiting, metrics | Horizontal, high throughput |
 | `core-api` | Core | Primary business logic and resource CRUD | Horizontal, moderate |
-| `metrics` | Observability | Metrics collection and aggregation | Low, periodic |
+| `metrics-service` | Observability and analytics | Business-event ingestion, aggregate metrics, activity forecasts, live dashboard updates | Independent, event-driven |
 | `config` | Platform | Configuration distribution | Low, static |
 
 Boundaries follow existing module layout (`src/api`, `src/config`, `src/api/metrics`)
@@ -24,7 +24,9 @@ so extraction is incremental rather than a rewrite.
 - **Synchronous:** HTTP/JSON over the internal network for request/response calls.
   - Requests carry `X-Request-Id` for tracing and `Authorization` for identity.
   - Responses use standard status codes; errors return `{ "error": { "code", "message" } }`.
-- **Asynchronous:** message queues are explicitly out of scope for this issue.
+- **Asynchronous updates:** the metrics service streams dashboard snapshots to
+  subscribed clients over Server-Sent Events. Event ingestion remains HTTP/JSON;
+  message queues are out of scope.
 - **Contract:** each service exposes a versioned base path (`/v1/...`). Breaking
   changes require a new version prefix.
 
@@ -43,9 +45,10 @@ duplicated logic while keeping services independently deployable.
 
 ## Migration Path
 
-1. Extract the first service (`metrics`) behind the gateway while the monolith
-   continues to serve all other routes.
-2. Route traffic to the extracted service; keep a fallback to the monolith.
+1. Run the independent `metrics-service` while the monolith continues to serve
+   all other routes.
+2. Send approved, aggregate business events to the service; keep a fallback to
+   the monolith for unrelated routes.
 3. Repeat extraction per boundary in the table above.
 4. Decommission monolith routes once each service is verified.
 
@@ -55,4 +58,7 @@ duplicated logic while keeping services independently deployable.
 - Communication protocol: see **Inter-Service Communication**.
 - Independent deployment: each service has its own build/deploy unit.
 - Service discovery: see **Service Discovery**.
-- First service extracted: `metrics` (step 1 of the migration path).
+- First service extracted: `metrics-service` (step 1 of the migration path).
+
+See [docs/ANALYTICS_METRICS.md](docs/ANALYTICS_METRICS.md) for its API, data
+retention, prediction method, and deployment instructions.
