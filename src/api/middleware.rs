@@ -202,3 +202,145 @@ pub async fn rate_limit_middleware(
         }
     }
 }
+
+/// Supported API versions, ordered from oldest to newest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ApiVersion {
+    V1,
+    V2,
+}
+
+impl ApiVersion {
+    /// The latest (current) API version.
+    pub const LATEST: ApiVersion = ApiVersion::V2;
+
+    /// Parse a version segment such as `v1` or `v2`.
+    pub fn parse(segment: &str) -> Option<Self> {
+        match segment {
+            "v1" => Some(ApiVersion::V1),
+            "v2" => Some(ApiVersion::V2),
+            _ => None,
+        }
+    }
+
+    /// URL path segment for this version.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ApiVersion::V1 => "v1",
+            ApiVersion::V2 => "v2",
+        }
+    }
+
+    /// Whether this version is deprecated.
+    pub fn is_deprecated(&self) -> bool {
+        matches!(self, ApiVersion::V1)
+    }
+
+    /// RFC 8594 `Sunset` header value for deprecated versions.
+    pub fn sunset(&self) -> Option<&'static str> {
+        match self {
+            ApiVersion::V1 => Some("Wed, 31 Dec 2025 23:59:59 GMT"),
+            ApiVersion::V2 => None,
+        }
+    }
+}
+
+/// Version negotiation and deprecation policy configuration.
+#[derive(Clone, Debug)]
+pub struct ApiVersionConfig {
+    /// Version used when a request does not specify one.
+    pub default_version: ApiVersion,
+    /// Versions that are still accepted.
+    pub supported: Vec<ApiVersion>,
+}
+
+impl Default for ApiVersionConfig {
+    fn default() -> Self {
+        Self {
+            default_version: ApiVersion::LATEST,
+            supported: vec![ApiVersion::V1, ApiVersion::V2],
+        }
+    }
+}
+
+impl ApiVersionConfig {
+    /// Negotiate the API version for a request path.
+    ///
+    /// Resolution order:
+    /// 1. Explicit `/v{n}/` path segment.
+    /// 2. `Accept-Version` header.
+    /// 3. Fallback to the configured default version.
+    ///
+    /// Returns `None` when an explicitly requested version is unsupported.
+    pub fn negotiate<B>(&self, req: &Request<B>) -> Option<ApiVersion> {
+        let path = req.uri().path();
+        let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+
+        // 1. Explicit version in the URL path (e.g. /v1/... or /api/v1/...).
+        for segment in &segments {
+            if let Some(version) = ApiVersion::parse(segment) {
+                return self.supported.contains(&version).then_some(version);
+            }
+        }
+
+        // 2. Version negotiation via the Accept-Version header.
+        if let Some(header) = req
+            .headers()
+            .get("accept-version")
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(version) = ApiVersion::parse(header.trim()) {
+                return self.supported.contains(&version).then_some(version);
+            }
+            return None;
+        }
+
+        // 3. Fallback to the default version.
+        Some(self.default_version)
+    }
+}
+
+/// Axum middleware implementing API version negotiation, fallback, and
+/// deprecation signalling via response headers.
+pub async fn api_version_middleware(
+    State(config): State<ApiVersionConfig>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let version = match config.negotiate(&req) {
+        Some(version) => version,
+        None => {
+            let body = "{\"error\":\"unsupported_api_version\"}";
+            let mut response = (StatusCode::BAD_REQUEST, body).into_response();
+            response
+                .headers_mut()
+                .insert("x-api-version", ApiVersion::LATEST.as_str().into());
+            return response;
+        }
+    };
+
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert("x-api-version", version.as_str().into());
+
+    if version.is_deprecated() {
+        headers.insert(
+            "deprecation",
+            "true".into(),
+        );
+        headers.insert(
+            "warning",
+            format!(
+                "299 - \"API version {} is deprecated; migrate to {}\"",
+                version.as_str(),
+                ApiVersion::LATEST.as_str()
+            )
+            .into(),
+        );
+        if let Some(sunset) = version.sunset() {
+            headers.insert("sunset", sunset.into());
+        }
+    }
+
+    response
+}

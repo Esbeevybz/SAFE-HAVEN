@@ -1087,5 +1087,7 @@ MIT
 <!-- handsoff-issue-970 -->
 - #970: Fix N+1 query problems in report generation
 
+<!-- handsoff-issue-1173 -->
+- #1173: Implement Container Orchestration Resource Optimization
 <!-- handsoff-issue-1181 -->
 - #1181: Implement Risk-Based Access Control for Deposit Limits
