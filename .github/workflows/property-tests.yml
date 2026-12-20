@@ -1,0 +1,237 @@
+name: Property-Based Testing
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths:
+      - 'services/**'
+      - '.github/workflows/property-tests.yml'
+  pull_request:
+    branches: [ main, develop ]
+    paths:
+      - 'services/**'
+      - '.github/workflows/property-tests.yml'
+
+concurrency:
+  group: property-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  property-tests:
+    name: Property-Based Tests
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        rust: [stable]
+    timeout-minutes: 15
+    
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v3
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      - name: Cache cargo index
+        uses: actions/cache@v3
+        with:
+          path: ~/.cargo/git
+          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-git-
+
+      - name: Cache cargo build
+        uses: actions/cache@v3
+        with:
+          path: services/target
+          key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-build-target-
+
+      - name: Run property tests (256 cases - quick validation)
+        run: |
+          cd services
+          PROPTEST_CASES=256 cargo test --lib tests:: --verbose
+        env:
+          RUST_LOG: debug
+
+      - name: Run edge case tests
+        run: |
+          cd services
+          cargo test --lib tests::edge_case_documentation:: --verbose
+        env:
+          RUST_LOG: debug
+
+      - name: Run state machine tests
+        run: |
+          cd services
+          cargo test --lib tests::state_machine_tests:: --verbose
+        env:
+          RUST_LOG: debug
+
+  property-tests-exhaustive:
+    name: Exhaustive Property Testing (1000 cases)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v3
+        with:
+          path: services/target
+          key: ${{ runner.os }}-cargo-exhaustive-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-exhaustive-
+
+      - name: Run exhaustive property tests (1000 cases)
+        run: |
+          cd services
+          PROPTEST_CASES=1000 cargo test --lib tests:: --verbose
+        env:
+          RUST_LOG: info
+
+      - name: Upload regression data
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: proptest-regressions
+          path: services/proptest-regressions/
+          retention-days: 30
+
+  coverage:
+    name: Code Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install tarpaulin
+        run: cargo install cargo-tarpaulin
+
+      - name: Generate coverage report
+        run: |
+          cd services
+          cargo tarpaulin --lib tests:: --out Xml --timeout 300 --exclude-files tests/proptest_helpers.rs
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v3
+        with:
+          files: ./services/cobertura.xml
+          flags: property-tests
+          name: property-tests-coverage
+          fail_ci_if_error: false
+
+  lint:
+    name: Lint and Format Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: |
+          cd services
+          cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: |
+          cd services
+          cargo clippy --lib tests:: -- -D warnings
+
+  miri:
+    name: Undefined Behavior Detection (Miri)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with Miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      - name: Run tests under Miri
+        run: |
+          cd services
+          MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly miri test --lib tests::property_generators -- --nocapture
+        env:
+          RUST_LOG: debug
+        continue-on-error: true  # Miri detection is not blocking
+
+  security-audit:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run cargo-audit
+        run: |
+          cd services
+          cargo audit
+
+  report-status:
+    name: Report Test Results
+    runs-on: ubuntu-latest
+    needs: [property-tests, coverage, lint]
+    if: always()
+    timeout-minutes: 5
+
+    steps:
+      - name: Comment on PR with results
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v6
+        with:
+          script: |
+            const status = '${{ needs.property-tests.result }}'
+            const coverage = '${{ needs.coverage.result }}'
+            const lint = '${{ needs.lint.result }}'
+            
+            const results = {
+              'Property Tests': status,
+              'Coverage': coverage,
+              'Linting': lint
+            };
+            
+            const summary = Object.entries(results)
+              .map(([name, status]) => `- ${name}: ${status}`)
+              .join('\n');
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `## Property-Based Testing Results\n\n${summary}`
+            });

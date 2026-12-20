@@ -4,6 +4,8 @@ members = [
     "services/shared",
     "services/discovery",
     "services/api-gateway",
+    "services/consensus",
+    "services",
 ]
 resolver = "2"
 

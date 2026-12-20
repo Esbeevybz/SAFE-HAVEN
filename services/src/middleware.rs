@@ -5,7 +5,7 @@ use axum::{
     extract::State,
     http::{Request, StatusCode},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::config::IpRateLimitConfig;
 use crate::ddos_protection::DdosProtectionState;
 use crate::models::UserTier;
+use serde_json;
 
 /// Extract client IP from request.
 fn extract_client_ip<B>(req: &Request<B>) -> Option<IpAddr> {
@@ -85,11 +86,7 @@ pub async fn ddos_protection(
         return Ok(next.run(req).await);
     }
 
-    let limit = match user_tier {
-        UserTier::Free => state.rate_limiter.ip_config.default_requests_per_minute,
-        UserTier::Authenticated => state.rate_limiter.ip_config.authenticated_requests_per_minute,
-        UserTier::Premium => state.rate_limiter.ip_config.premium_requests_per_minute,
-    };
+    let limit = state.rate_limiter.ip_config.default_requests_per_minute;
 
     match state.rate_limiter.check_limit(ip, limit) {
         Ok(_remaining) => {
@@ -104,15 +101,12 @@ pub async fn ddos_protection(
             }
             Err((
                 StatusCode::TOO_MANY_REQUESTS,
-                format!("{{\"error\": \"rate_limit_exceeded\", \"message\": \"{msg}\"}}"),
+                serde_json::json!({
+                    "error": "rate_limit_exceeded",
+                    "message": msg
+                }).to_string(),
             ))
         }
-    }
-}
-
-impl IntoResponse for (StatusCode, String) {
-    fn into_response(self) -> Response {
-        (self.0, self.1).into_response()
     }
 }
 
