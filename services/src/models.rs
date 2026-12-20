@@ -1,8 +1,12 @@
 /// Data models for the API server.
 
-use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use serde::{Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthResponse {
@@ -53,6 +57,19 @@ pub struct RateLimitCheckResult {
     pub remaining: u32,
     pub limit: u32,
     pub reset_after: u64,
+}
+
+/// Error response type for middleware
+#[derive(Debug, Serialize)]
+pub struct ErrorResponse {
+    pub error: String,
+    pub message: String,
+}
+
+impl IntoResponse for ErrorResponse {
+    fn into_response(self) -> Response {
+        (StatusCode::TOO_MANY_REQUESTS, Json(self)).into_response()
+    }
 }
 
 pub fn unix_now() -> u64 {
