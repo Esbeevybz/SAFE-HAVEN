@@ -1,9 +1,13 @@
+use axum::{routing::get, Router};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tower_http::cors::CorsLayer;
 use axum::{middleware, routing::get, Router};
 use safe_haven_backend::{
     config::Config,
     ddos_protection::init_ddos_protection,
     handlers,
-    middleware::ddos_protection as ddos_protection_middleware,
+    middleware::ddos_protection,
     rate_limit::RateLimiter,
     synthetic_monitoring::SyntheticMonitoringSystem,
     AppState,
@@ -31,6 +35,7 @@ async fn main() {
         config.rate_limit.degradation_config.clone(),
     ));
 
+    // Initialize DDoS protection
     let ddos_state = init_ddos_protection(
         config.rate_limit.ip_config.clone(),
         config.rate_limit.behavioral_config.clone(),
@@ -52,6 +57,7 @@ async fn main() {
         .layer(CorsLayer::permissive())
         .layer(middleware::from_fn_with_state(
             ddos_state.clone(),
+            ddos_protection,
             ddos_protection_middleware,
         ))
         .with_state(Arc::new(AppState {
@@ -67,5 +73,35 @@ async fn main() {
 
     tracing::info!("Server listening on {}", addr);
 
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("Server error");
     axum::serve(listener, app).await.expect("Server error");
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+
+    tracing::info!("Shutdown signal received; draining requests");
 }

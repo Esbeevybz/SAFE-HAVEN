@@ -1,0 +1,27 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: safe-haven-backup
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: safe-haven.backup
+      rules:
+        - alert: SafeHavenBackupJobFailed
+          expr: kube_job_status_failed{namespace="safe-haven",job_name=~"safe-haven-contract-backup-.*"} > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: SAFE-HAVEN contract backup job failed
+            description: Inspect the failed CronJob and restore a verified daily backup before the snapshot age exceeds 26 hours.
+        - alert: SafeHavenBackupTooOld
+          expr: kube_cronjob_status_last_successful_time{namespace="safe-haven",cronjob="safe-haven-contract-backup"} == 0 or time() - kube_cronjob_status_last_successful_time{namespace="safe-haven",cronjob="safe-haven-contract-backup"} > 93600
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: No successful SAFE-HAVEN backup in the last 26 hours
+            description: Check CronJob scheduling, S3 access, Stellar RPC health, and backup checksums.
