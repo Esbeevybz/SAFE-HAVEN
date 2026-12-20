@@ -9,6 +9,7 @@ import { Header } from './components/Header'
 import { TabNav } from './components/TabNav'
 import { WalletInfoModal } from './components/WalletInfoModal'
 import { VersionWarningBanner } from './components/VersionWarningBanner'
+import { PausedNotice } from './components/PausedNotice'
 import { OnboardingWizard } from './components/OnboardingWizard'
 import { Dashboard } from './pages/Dashboard'
 import { DepositPage } from './pages/DepositPage'
@@ -16,6 +17,7 @@ import { WithdrawPage } from './pages/WithdrawPage'
 import { YieldDashboard } from './pages/YieldDashboard'
 import { SettingsPage } from './pages/SettingsPage'
 import { AdminPage } from './pages/AdminPage'
+import { ProposalVotingPage } from './pages/ProposalVotingPage'
 import { ContractExplorer } from './pages/ContractExplorer'
 import type { PageTab } from './types'
 
@@ -62,6 +64,7 @@ function AppInner() {
               {activeTab === 'yield'     && 'Yield Dashboard'}
               {activeTab === 'settings'  && 'Settings'}
               {activeTab === 'admin'     && 'Admin Panel'}
+              {activeTab === 'proposals' && 'Governance'}
               {activeTab === 'logs'      && 'Contract Operations Log'}
             </h1>
             <p className="text-xs md:text-sm text-slate-400 mt-0.5">
@@ -71,6 +74,7 @@ function AppInner() {
               {activeTab === 'yield'     && 'Track your compound interest earnings'}
               {activeTab === 'settings'  && 'Manage recovery contacts and account protection'}
               {activeTab === 'admin'     && 'Contract administration controls'}
+              {activeTab === 'proposals' && 'Review and vote on governance proposals'}
               {activeTab === 'logs'      && 'Track all contract operations and transactions'}
             </p>
           </div>
@@ -98,6 +102,9 @@ function AppInner() {
         )}
         {activeTab === 'admin' && (
           <AdminPage contractInfo={contractInfo} onContractInfoRefresh={contractInfo.refresh} />
+        )}
+        {activeTab === 'proposals' && (
+          <ProposalVotingPage contractInfo={contractInfo} />
         )}
       </main>
 

@@ -44,7 +44,37 @@ export interface WalletInfo {
 }
 
 /** Tab pages */
-export type PageTab = 'dashboard' | 'deposit' | 'withdraw' | 'yield' | 'settings' | 'admin'
+export type PageTab = 'dashboard' | 'deposit' | 'withdraw' | 'yield' | 'settings' | 'admin' | 'proposals'
+
+/** Proposal status */
+export type ProposalStatus = 'review' | 'voting' | 'approved' | 'executed' | 'vetoed'
+
+/** Governance proposal */
+export interface Proposal {
+  id: number
+  title: string
+  description: string
+  proposer: string                      // Stellar address
+  status: ProposalStatus
+  approvalVotes: number
+  rejectionVotes: number
+  vetoVotes: number
+  diffUrl: string                       // Link to code diff
+  auditUrl: string                      // Link to audit/review
+  reviewUrl: string                     // Link to reviewer's comments (optional)
+  createdAt: number                     // Unix timestamp (seconds)
+  approvedAt?: number                   // Unix timestamp when approved (optional)
+  userVote?: boolean                    // true = approved, false = rejected (optional, undefined = not voted)
+}
+
+/** User vote on a proposal */
+export interface Vote {
+  proposalId: number
+  voter: string                         // Stellar address
+  approve: boolean                      // true = approve, false = reject
+  comment?: string                      // Optional comment
+  timestamp: number                     // Unix timestamp (seconds)
+}
 
 export type RecoveryContactType = 'email' | 'wallet'
 
