@@ -12,6 +12,8 @@ BACKUP_STORAGE="${BACKUP_STORAGE:-ipfs}"
 IPFS_API_URL="${IPFS_API_URL:-http://127.0.0.1:5001}"
 S3_BUCKET="${S3_BUCKET:-}"
 S3_PREFIX="${S3_PREFIX:-safe-haven/}"
+S3_SSE="${S3_SSE:-AES256}"
+S3_KMS_KEY_ID="${S3_KMS_KEY_ID:-}"
 PAGE_SIZE="${PAGE_SIZE:-25}"
 
 command -v jq >/dev/null || { echo "ERROR: jq is required." >&2; exit 1; }
@@ -105,17 +107,41 @@ jq -n \
       depositor_count: $depositor_count, depositors: $depositors, deposits: $deposits}' \
     >"$backup_file"
 
+checksum_file="${backup_file}.sha256"
+sha256sum "$backup_file" >"$checksum_file"
+
 case "$BACKUP_STORAGE" in
     ipfs)
         command -v curl >/dev/null || { echo "ERROR: curl is required for IPFS uploads." >&2; exit 1; }
         ipfs_response=$(curl -fsS -X POST -F "file=@$backup_file" "$IPFS_API_URL/api/v0/add?pin=true")
         ipfs_cid=$(jq -er '.Hash' <<<"$ipfs_response")
         echo "IPFS CID: $ipfs_cid"
+        checksum_response=$(curl -fsS -X POST -F "file=@$checksum_file" "$IPFS_API_URL/api/v0/add?pin=true")
+        checksum_cid=$(jq -er '.Hash' <<<"$checksum_response")
+        echo "Checksum CID: $checksum_cid"
         ;;
     s3)
         : "${S3_BUCKET:?Set S3_BUCKET when BACKUP_STORAGE=s3}"
         command -v aws >/dev/null || { echo "ERROR: aws CLI is required for S3 uploads." >&2; exit 1; }
-        aws s3 cp "$backup_file" "s3://$S3_BUCKET/${S3_PREFIX}${backup_file##*/}"
+        s3_options=(--sse "$S3_SSE")
+        if [[ "$S3_SSE" == "aws:kms" ]]; then
+            : "${S3_KMS_KEY_ID:?Set S3_KMS_KEY_ID when S3_SSE=aws:kms}"
+            s3_options+=(--sse-kms-key-id "$S3_KMS_KEY_ID")
+        fi
+        prefix="${S3_PREFIX%/}"
+        upload_tier() {
+            local tier="$1"
+            local destination="s3://$S3_BUCKET/${prefix:+$prefix/}${tier}/"
+            aws s3 cp "$backup_file" "${destination}${backup_file##*/}" "${s3_options[@]}"
+            aws s3 cp "$checksum_file" "${destination}${checksum_file##*/}" "${s3_options[@]}"
+        }
+        upload_tier daily
+        if [[ "$(date -u +%u)" == "7" ]]; then
+            upload_tier weekly
+        fi
+        if [[ "$(date -u +%d)" == "01" ]]; then
+            upload_tier monthly
+        fi
         ;;
     local)
         echo "Backup retained locally; configure BACKUP_STORAGE=ipfs or s3 for remote storage."

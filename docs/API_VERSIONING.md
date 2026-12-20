@@ -1,80 +1,116 @@
 # API Versioning Strategy
 
-This document defines how the API is versioned, how clients select a version, how
-version information is surfaced in responses, and how versions are deprecated.
+This document defines how the API is versioned, how multiple versions are supported
+simultaneously, and how versions are deprecated and sunset.
 
-## Versioning scheme
+## 1. Version in the URL Path
 
-The API uses **URL-based versioning**. The major version is part of the path:
+Every API endpoint is namespaced by a major version in the URL path:
 
 ```
-/api/v1/<resource>
-/api/v2/<resource>
+GET /v1/services
+GET /v2/services
 ```
 
-- Only the **major** version appears in the URL. Minor and patch changes are
-  backward compatible and do not change the path.
-- A breaking change (removing/renaming a field, changing a type or the meaning of
-  an existing field, changing status codes, etc.) requires a new major version.
-- Additive, backward-compatible changes (new optional fields, new endpoints) ship
-  within the current major version.
+- The version segment is mandatory for all public endpoints.
+- Requests without a version segment are rejected with `400 Bad Request`
+  (see fallback rules in section 4).
+- The version in the path is the primary source of truth for routing and
+  serialization.
 
-## Running multiple versions
+## 2. Semantic Versioning for APIs
 
-At most **two** major versions run simultaneously: the current version and the
-previous one. When a new major version is introduced, the oldest supported version
-enters its deprecation window (see below) and is removed once the window closes.
+API versions follow `MAJOR.MINOR.PATCH` semantics, exposed via the
+`X-API-Version` response header:
 
-## Selecting a version
+| Change type | Version bump | Example |
+|-------------|--------------|---------|
+| Breaking change (removed/renamed field, changed type, changed semantics) | MAJOR | `1.4.2` -> `2.0.0` |
+| Backward-compatible addition (new optional field, new endpoint) | MINOR | `1.4.2` -> `1.5.0` |
+| Bug fix / no contract change | PATCH | `1.4.2` -> `1.4.3` |
 
-Clients specify the desired version in one of two ways, in order of precedence:
+Only the MAJOR version appears in the URL path. MINOR and PATCH are
+communicated through the `X-API-Version` header and the changelog below.
 
-1. **URL path** — `GET /api/v2/health` (preferred).
-2. **`Accept-Version` header** — `Accept-Version: v2`. Used when the client cannot
-   change the path (e.g. a shared gateway).
+## 3. Version Support Lifecycle
 
-If neither is provided, the request is served by the **default (current)** version.
-Requests for an unsupported or unknown version are rejected with `400 Bad Request`
-and a body describing the supported versions.
+Each MAJOR version moves through the following lifecycle:
 
-## Version information in responses
+| Stage | Description | Duration |
+|-------|-------------|----------|
+| **Current** | Actively developed; new features land here. | — |
+| **Supported** | Receives bug and security fixes only. | At least 12 months after the next MAJOR is released |
+| **Deprecated** | Still functional; responses include deprecation headers. | At least 6 months |
+| **Sunset** | Removed; requests return `410 Gone`. | — |
 
-Every API response includes the version that served it:
+At most two MAJOR versions are supported simultaneously (current + previous).
 
-- Response header: `X-API-Version: v2`
-- Response body envelope (where applicable): a top-level `api_version` field.
+## 4. Version Negotiation and Fallback
 
-When a request is served by a deprecated version, the response also includes:
+Version resolution order:
 
-- `Deprecation: true`
-- `Sunset: <HTTP-date>` — the date the version will be removed.
-- `Link: <docs/API_VERSIONING.md>; rel="deprecation"`
+1. **URL path** (`/v2/...`) — highest priority.
+2. **`Accept-Version` request header** (e.g. `Accept-Version: 2.0`) — used only
+   when the path has no version segment.
+3. **Fallback** — if neither is present, the request is routed to the current
+   MAJOR version and the response includes `X-API-Version` so clients can
+   detect the version they were served.
 
-## Deprecation policy and timeline
+If a requested version does not exist, the API returns `400 Bad Request` with
+an error body listing the supported versions. If a requested version has been
+sunset, the API returns `410 Gone` with the `Sunset` header.
 
-When a major version is superseded:
+## 5. Request/Response Versioning and Field Mapping
 
-| Phase            | Duration        | Behavior                                                        |
-|------------------|-----------------|-----------------------------------------------------------------|
-| Announcement     | day 0           | New version released; old version marked deprecated in docs.    |
-| Deprecation      | 6 months        | Old version still served; responses carry deprecation headers.  |
-| Sunset           | end of window   | Old version removed; requests return `410 Gone`.                |
+Each MAJOR version has its own request/response serializers. A version adapter
+maps between the internal canonical model and the version-specific wire format:
 
-- The minimum deprecation window is **6 months** from announcement to sunset.
-- The sunset date is published in the `Sunset` header and in this document.
-- Breaking changes are never introduced into a version that is still supported.
+- **Upgrade (older request -> canonical):** missing fields are filled with
+  documented defaults; renamed fields are mapped to their canonical names.
+- **Downgrade (canonical -> older response):** fields introduced after the
+  requested version are omitted; renamed fields are emitted under their legacy
+  names.
 
-## Migrating existing clients
+Field mapping rules are additive: a field is never silently repurposed across
+versions. Any rename is recorded in the breaking-changes table below.
 
-1. Read the changelog for the new major version and identify breaking changes.
-2. Point clients at the new path (`/api/v2/...`) or send `Accept-Version: v2`.
-3. Watch for `Deprecation`/`Sunset` headers on the old version to track the
-   remaining migration window.
-4. Remove references to the old version before its sunset date.
+## 6. Deprecation Warnings in Response Headers
 
-## Version history
+Deprecated versions include the following headers on every response:
 
-| Version | Status      | Notes                          |
-|---------|-------------|--------------------------------|
-| v1      | Deprecated  | Initial versioned API.         |
-| v2      | Current     | Current default version.       |
+```
+Deprecation: true
+Sunset: Sat, 31 Dec 2026 23:59:59 GMT
+Link: <https://docs.example.com/api/v1>; rel="deprecation"
+Warning: 299 - "API v1 is deprecated and will be removed on 2026-12-31"
+```
+
+- `Deprecation` is present for the entire Deprecated stage.
+- `Sunset` indicates the planned removal date (RFC 7231 HTTP-date).
+- `Link` points to migration documentation.
+- `Warning` provides a human-readable message.
+
+## 7. Breaking Changes by Version
+
+### v2 (current)
+
+- `GET /v2/services` returns `items` instead of `services`.
+- `Service.status` is now an enum (`running`, `stopped`, `failed`) instead of a
+  free-form string.
+- `created_at` is now RFC 3339 with timezone offset (was Unix epoch seconds).
+- Removed deprecated `GET /v1/services/:id/health`; use `GET /v2/services/:id`.
+
+### v1 (deprecated)
+
+- Initial public version. No breaking changes within the v1 line.
+
+## 8. Testing Requirements
+
+- **Per-version format validation:** request/response payloads validate against
+  the schema for the requested version.
+- **Backward compatibility:** v1 clients continue to receive v1-shaped
+  responses while v2 is current.
+- **Deprecation accuracy:** deprecated versions emit `Deprecation`, `Sunset`,
+  `Link`, and `Warning` headers; current versions do not.
+- **Version transitions:** upgrading a client from v1 to v2 and downgrading a
+  v2 request to v1 produce the documented field mappings.
