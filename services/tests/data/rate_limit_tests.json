@@ -1,0 +1,93 @@
+[
+  {
+    "id": "rl-scenario-01",
+    "description": "Free tier user within limit",
+    "parameters": {
+      "user_tier": "free",
+      "requests": 500,
+      "limit": 1000,
+      "window_ms": 60000
+    },
+    "expected_behavior": "Should allow all requests"
+  },
+  {
+    "id": "rl-scenario-02",
+    "description": "Free tier user exceeds limit",
+    "parameters": {
+      "user_tier": "free",
+      "requests": 1500,
+      "limit": 1000,
+      "window_ms": 60000
+    },
+    "expected_behavior": "Should reject after 1000 requests"
+  },
+  {
+    "id": "rl-scenario-03",
+    "description": "Authenticated user within limit",
+    "parameters": {
+      "user_tier": "authenticated",
+      "requests": 1500,
+      "limit": 2000,
+      "window_ms": 60000
+    },
+    "expected_behavior": "Should allow all requests"
+  },
+  {
+    "id": "rl-scenario-04",
+    "description": "Premium user high volume",
+    "parameters": {
+      "user_tier": "premium",
+      "requests": 9000,
+      "limit": 10000,
+      "window_ms": 60000
+    },
+    "expected_behavior": "Should allow all requests"
+  },
+  {
+    "id": "rl-scenario-05",
+    "description": "Window reset scenario",
+    "parameters": {
+      "user_tier": "free",
+      "requests_before_reset": 1000,
+      "requests_after_reset": 500,
+      "window_ms": 60000
+    },
+    "expected_behavior": "Should reset counter after window expires"
+  },
+  {
+    "id": "rl-scenario-06",
+    "description": "Exact boundary: at limit",
+    "parameters": {
+      "user_tier": "free",
+      "requests": 1000,
+      "limit": 1000,
+      "window_ms": 60000
+    },
+    "expected_behavior": "Should allow exactly 1000 requests",
+    "is_edge_case": true
+  },
+  {
+    "id": "rl-scenario-07",
+    "description": "Exact boundary: one over limit",
+    "parameters": {
+      "user_tier": "free",
+      "requests": 1001,
+      "limit": 1000,
+      "window_ms": 60000
+    },
+    "expected_behavior": "Should reject the 1001st request",
+    "is_edge_case": true
+  },
+  {
+    "id": "rl-scenario-08",
+    "description": "Zero limit edge case",
+    "parameters": {
+      "user_tier": "blocked",
+      "requests": 1,
+      "limit": 0,
+      "window_ms": 60000
+    },
+    "expected_behavior": "Should reject all requests",
+    "is_edge_case": true
+  }
+]

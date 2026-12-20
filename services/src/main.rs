@@ -1,17 +1,7 @@
-/// SAFE-HAVEN API Server with Comprehensive Rate Limiting and DDoS Protection
-///
-/// This service implements:
-/// - IP-based rate limiting with configurable thresholds
-/// - Behavioral rate limiting and anomaly detection
-/// - Distributed rate limiting across service instances
-/// - DDoS mitigation strategies
-/// - Graceful degradation under load
-/// - Real-time DDoS alerts
-
 use axum::{
     extract::State,
     http::{Request, StatusCode},
-    middleware::{self, Next},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
@@ -21,12 +11,28 @@ use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 use tracing_subscriber;
 
+use safe_haven_backend::config;
+use safe_haven_backend::handlers;
+use safe_haven_backend::middleware as app_middleware;
+use safe_haven_backend::models;
+use safe_haven_backend::rate_limit;
+use safe_haven_backend::ddos_protection::{self, DdosProtectionState};
+use safe_haven_backend::{
+    config::Config,
+    ddos_protection::init_ddos_protection,
+    handlers,
+    middleware::ddos_protection as ddos_protection_middleware,
+    rate_limit::RateLimiter,
+    synthetic_monitoring::SyntheticMonitoringSystem,
+    AppState,
+};
 mod config;
 mod handlers;
 mod middleware;
 mod models;
 mod rate_limit;
 mod ddos_protection;
+pub mod key_management;
 
 use config::Config;
 use ddos_protection::{DdosProtectionState, init_ddos_protection};
@@ -42,7 +48,7 @@ async fn main() {
         )
         .init();
 
-    let config = Config::from_env();
+    let config = config::Config::from_env();
     tracing::info!("Starting SAFE-HAVEN API server with DDoS protection");
 
     // Initialize rate limiter
@@ -54,7 +60,7 @@ async fn main() {
     ));
 
     // Initialize DDoS protection
-    let ddos_state = init_ddos_protection(
+    let ddos_state = ddos_protection::init_ddos_protection(
         config.rate_limit.ip_config.clone(),
         config.rate_limit.behavioral_config.clone(),
         config.rate_limit.ddos_config.clone(),
@@ -62,20 +68,30 @@ async fn main() {
         config.protection_config,
     );
 
+    // Initialize synthetic monitoring system
+    let monitoring_config = SyntheticMonitoringSystem::default();
+    let monitoring_system = Arc::new(monitoring_config);
+
     // Build router
     let app = Router::new()
         .route("/health", get(handlers::health_check))
         .route("/api/status", get(handlers::status))
         .route("/api/metrics", get(handlers::metrics))
         .route("/api/alerts", get(handlers::alerts))
+        .nest(
+            "/monitoring",
+            safe_haven_backend::synthetic_monitoring_api::monitoring_router(),
+        )
         .layer(CorsLayer::permissive())
-        .layer(middleware::from_fn_with_state(
+        .layer(axum::middleware::from_fn_with_state(
             ddos_state.clone(),
-            middleware::ddos_protection,
+            app_middleware::ddos_protection,
+            ddos_protection_middleware,
         ))
         .with_state(Arc::new(AppState {
             rate_limiter,
             ddos_state,
+            monitoring_system,
         }));
 
     // Run server
@@ -89,9 +105,4 @@ async fn main() {
     axum::serve(listener, app)
         .await
         .expect("Server error");
-}
-
-pub struct AppState {
-    pub rate_limiter: Arc<RateLimiter>,
-    pub ddos_state: Arc<DdosProtectionState>,
 }

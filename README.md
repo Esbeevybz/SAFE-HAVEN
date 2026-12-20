@@ -1089,3 +1089,5 @@ MIT
 
 <!-- handsoff-issue-1173 -->
 - #1173: Implement Container Orchestration Resource Optimization
+<!-- handsoff-issue-1181 -->
+- #1181: Implement Risk-Based Access Control for Deposit Limits

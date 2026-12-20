@@ -3,6 +3,9 @@ members = [
     "contracts/safe-haven",
     "services/shared",
     "services/discovery",
+    "services/api-gateway",
+    "services/consensus",
+    "services",
 ]
 resolver = "2"
 
@@ -66,3 +69,9 @@ health_check_failure_threshold = 3
 health_check_success_threshold = 2
 auto_deregister_unhealthy = true
 metadata_fields = ["version", "capabilities"]
+[workspace.metadata.consistency]
+# Issue #1169: Eventual consistency SLA targets (P99 propagation time).
+read_your_write_max_ms = 500
+propagation_p99_ms = 2000
+stale_data_threshold_ms = 5000
+conflict_resolution = "version-vector-lww"
