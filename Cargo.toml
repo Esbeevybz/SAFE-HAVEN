@@ -6,6 +6,7 @@ members = [
     "services/api-gateway",
     "services/consensus",
     "services",
+    "services/metrics-service",
 ]
 resolver = "2"
 

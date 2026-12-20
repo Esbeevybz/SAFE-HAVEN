@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import type { ReactNode } from 'react'
 import type { PageTab } from '../types'
 
 interface TabNavProps {
@@ -10,7 +11,7 @@ interface TabNavProps {
 interface TabDef {
   id: PageTab
   label: string
-  icon: React.ReactNode
+  icon: ReactNode
   adminOnly?: boolean
 }
 
@@ -71,6 +72,12 @@ const tabs: TabDef[] = [
     ),
   },
   {
+    id: 'analytics',
+    label: 'Analytics',
+    adminOnly: true,
+    icon: (
+      <svg viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
+        <path d="M3 3h2v14H3zm6 6h2v8H9zm6-5h2v13h-2z" />
     id: 'proposals',
     label: 'Governance',
     icon: (

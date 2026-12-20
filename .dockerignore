@@ -1,4 +1,9 @@
 .git
+.env
+.env.*
+**/node_modules
+**/target
+coverage
 .github
 .vscode
 target
