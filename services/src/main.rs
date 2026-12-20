@@ -2,6 +2,7 @@ use axum::{routing::get, Router};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
+use axum::{middleware, routing::get, Router};
 use safe_haven_backend::{
     config::Config,
     ddos_protection::init_ddos_protection,
@@ -11,10 +12,12 @@ use safe_haven_backend::{
     synthetic_monitoring::SyntheticMonitoringSystem,
     AppState,
 };
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tower_http::cors::CorsLayer;
 
 #[tokio::main]
 async fn main() {
-    // Initialize tracing
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::from_default_env()
@@ -25,7 +28,6 @@ async fn main() {
     let config = Config::from_env();
     tracing::info!("Starting SAFE-HAVEN API server with DDoS protection");
 
-    // Initialize rate limiter
     let rate_limiter = Arc::new(RateLimiter::new(
         config.rate_limit.ip_config.clone(),
         config.rate_limit.behavioral_config.clone(),
@@ -41,12 +43,8 @@ async fn main() {
         config.rate_limit.degradation_config.clone(),
         config.protection_config,
     );
+    let monitoring_system = Arc::new(SyntheticMonitoringSystem::default());
 
-    // Initialize synthetic monitoring system
-    let monitoring_config = SyntheticMonitoringSystem::default();
-    let monitoring_system = Arc::new(monitoring_config);
-
-    // Build router
     let app = Router::new()
         .route("/health", get(handlers::health_check))
         .route("/api/status", get(handlers::status))
@@ -57,9 +55,10 @@ async fn main() {
             safe_haven_backend::synthetic_monitoring_api::monitoring_router(),
         )
         .layer(CorsLayer::permissive())
-        .layer(axum::middleware::from_fn_with_state(
+        .layer(middleware::from_fn_with_state(
             ddos_state.clone(),
             ddos_protection,
+            ddos_protection_middleware,
         ))
         .with_state(Arc::new(AppState {
             rate_limiter,
@@ -67,7 +66,6 @@ async fn main() {
             monitoring_system,
         }));
 
-    // Run server
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -79,6 +77,7 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("Server error");
+    axum::serve(listener, app).await.expect("Server error");
 }
 
 async fn shutdown_signal() {

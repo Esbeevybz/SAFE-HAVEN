@@ -11,6 +11,11 @@ env:
   STELLAR_CLI_VERSION: "26.0.0"
   DEPLOYMENT_TIMEOUT: 900  # 15 minutes in seconds
   STAGING_NETWORK: staging
+  # Blue-green / canary rollout controls
+  CANARY_STAGES: "5,25,100"
+  CANARY_STAGE_DELAY: 120  # seconds of observation per stage
+  MAX_ERROR_RATE: 1.0       # percent
+  MAX_LATENCY_MS: 2000      # p95 latency threshold
 
 jobs:
   # ----------------------------------------------------------------
@@ -111,7 +116,7 @@ jobs:
           retention-days: 7
 
   # ----------------------------------------------------------------
-  #  Deploy to Staging
+  #  Deploy to Staging (Blue-Green with Canary + Auto Rollback)
   # ----------------------------------------------------------------
   deploy-staging:
     name: Deploy to Staging
@@ -122,6 +127,7 @@ jobs:
     outputs:
       contract-id: ${{ steps.deploy.outputs.contract-id }}
       deployment-url: ${{ steps.deploy.outputs.deployment-url }}
+      active-color: ${{ steps.promote.outputs.active-color }}
     steps:
       - uses: actions/checkout@v4
 
@@ -136,12 +142,28 @@ jobs:
           curl -sSL "https://github.com/stellar/stellar-cli/releases/download/v${{ env.STELLAR_CLI_VERSION }}/stellar-cli-v${{ env.STELLAR_CLI_VERSION }}-x86_64-unknown-linux-gnu.tar.gz" \
             | tar -xz -C /usr/local/bin stellar
 
-      - name: Deploy to staging
+      - name: Resolve blue-green target environment
+        id: bg
+        run: |
+          set -euo pipefail
+          # Determine which color is currently live; deploy to the inactive one.
+          ACTIVE_COLOR=$(cat .deploy/active-color 2>/dev/null || echo "blue")
+          if [[ "$ACTIVE_COLOR" == "blue" ]]; then
+            TARGET_COLOR="green"
+          else
+            TARGET_COLOR="blue"
+          fi
+          echo "active-color=${ACTIVE_COLOR}" >> $GITHUB_OUTPUT
+          echo "target-color=${TARGET_COLOR}" >> $GITHUB_OUTPUT
+          echo "Deploying to inactive environment: ${TARGET_COLOR} (live: ${ACTIVE_COLOR})"
+
+      - name: Deploy to staging (inactive color)
         id: deploy
         env:
           SOROBAN_SECRET_KEY: ${{ secrets.STAGING_SOROBAN_SECRET_KEY }}
           ADMIN_ADDRESS: ${{ secrets.STAGING_ADMIN_ADDRESS }}
           STAGING_RPC_URL: ${{ secrets.STAGING_RPC_URL }}
+          TARGET_COLOR: ${{ steps.bg.outputs.target-color }}
         run: |
           set -euo pipefail
           
@@ -152,14 +174,14 @@ jobs:
           RPC_URL="${STAGING_RPC_URL:-https://soroban-staging.stellar.org}"
           NETWORK_PASSPHRASE="Staging SDF Network ; September 2015"
           
-          echo "=== Staging Deployment Start ===" >> deployment.log
+          echo "=== Staging Deployment Start (${TARGET_COLOR}) ===" >> deployment.log
           echo "Timestamp: $(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> deployment.log
           echo "Git SHA: ${{ github.sha }}" >> deployment.log
           echo "Branch: ${{ github.ref_name }}" >> deployment.log
           echo ""
           
-          # Deploy contract
-          echo ">>> Deploying contract to staging..."
+          # Deploy contract to the inactive (blue/green) environment
+          echo ">>> Deploying contract to staging (${TARGET_COLOR})..."
           CONTRACT_ID=$(stellar contract deploy \
             --wasm ./artifacts/safe_haven.optimized.wasm \
             --source "$SOROBAN_SECRET_KEY" \
@@ -201,11 +223,74 @@ jobs:
           fi
           
           echo "    ✅ Verification passed: contract is live" | tee -a deployment.log
-          echo "=== Staging Deployment Success ===" >> deployment.log
+          echo "=== Staging Deployment Success (${TARGET_COLOR}) ===" >> deployment.log
           echo "Completion: $(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> deployment.log
           
           echo "contract-id=${CONTRACT_ID}" >> $GITHUB_OUTPUT
           echo "deployment-url=https://explorer.stellar.org?resource=contract&resourceCode=${CONTRACT_ID}&network=staging" >> $GITHUB_OUTPUT
+
+      - name: Canary traffic shifting with validation
+        id: canary
+        env:
+          TARGET_COLOR: ${{ steps.bg.outputs.target-color }}
+          CONTRACT_ID: ${{ steps.deploy.outputs.contract-id }}
+        run: |
+          set -euo pipefail
+          IFS=',' read -ra STAGES <<< "${CANARY_STAGES}"
+          for PCT in "${STAGES[@]}"; do
+            echo ">>> Shifting ${PCT}% of traffic to ${TARGET_COLOR} (${CONTRACT_ID})"
+            # Apply traffic weight via load balancer / routing config
+            bash scripts/traffic_shift.sh "${TARGET_COLOR}" "${PCT}" || {
+              echo "ERROR: traffic shift to ${PCT}% failed"; exit 1;
+            }
+            echo ">>> Observing for ${CANARY_STAGE_DELAY}s at ${PCT}%..."
+            sleep "${CANARY_STAGE_DELAY}"
+            # Automated validation: error rate + latency from monitoring
+            if ! bash scripts/canary_validate.sh "${MAX_ERROR_RATE}" "${MAX_LATENCY_MS}"; then
+              echo "ERROR: canary validation failed at ${PCT}% — triggering rollback"
+              echo "rollback-needed=true" >> $GITHUB_OUTPUT
+              exit 1
+            fi
+            echo "    ✅ ${PCT}% stage validated (error rate <= ${MAX_ERROR_RATE}%, p95 <= ${MAX_LATENCY_MS}ms)"
+          done
+          echo "rollback-needed=false" >> $GITHUB_OUTPUT
+
+      - name: Promote (finalize blue-green switch)
+        id: promote
+        if: success()
+        env:
+          TARGET_COLOR: ${{ steps.bg.outputs.target-color }}
+        run: |
+          set -euo pipefail
+          mkdir -p .deploy
+          echo "${TARGET_COLOR}" > .deploy/active-color
+          echo "active-color=${TARGET_COLOR}" >> $GITHUB_OUTPUT
+          echo "✅ Promoted ${TARGET_COLOR} to 100% traffic (zero-downtime)"
+
+      - name: Automatic rollback on failure
+        if: failure() && steps.canary.outputs.rollback-needed == 'true'
+        env:
+          ACTIVE_COLOR: ${{ steps.bg.outputs.active-color }}
+        run: |
+          set -euo pipefail
+          echo ">>> Rolling back: restoring 100% traffic to ${ACTIVE_COLOR}"
+          bash scripts/traffic_shift.sh "${ACTIVE_COLOR}" 100 || {
+            echo "ERROR: rollback traffic shift failed"; exit 1;
+          }
+          echo "✅ Rollback complete — ${ACTIVE_COLOR} is live again"
+
+      - name: Publish deployment status
+        if: always()
+        run: |
+          STATUS="${{ job.status }}"
+          echo "## Blue-Green Deployment Status" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- Status: ${STATUS}" >> $GITHUB_STEP_SUMMARY
+          echo "- Live color: ${{ steps.bg.outputs.active-color }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Target color: ${{ steps.bg.outputs.target-color }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Contract ID: ${{ steps.deploy.outputs.contract-id }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Canary stages: ${CANARY_STAGES}%" >> $GITHUB_STEP_SUMMARY
+          echo "- Thresholds: error rate <= ${MAX_ERROR_RATE}%, p95 <= ${MAX_LATENCY_MS}ms" >> $GITHUB_STEP_SUMMARY
 
       - name: Upload deployment log
         if: always()
@@ -213,67 +298,4 @@ jobs:
         with:
           name: staging-deployment-log
           path: deployment.log
-          retention-days: 30
-
-      - name: Post deployment summary
-        if: success()
-        run: |
-          echo "## 🎉 Staging Deployment Successful" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| Field | Value |" >> $GITHUB_STEP_SUMMARY
-          echo "|---|---|" >> $GITHUB_STEP_SUMMARY
-          echo "| Contract ID | \`${{ steps.deploy.outputs.contract-id }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Network | staging |" >> $GITHUB_STEP_SUMMARY
-          echo "| Commit | [\`${{ github.sha }}\`](https://github.com/${{ github.repository }}/commit/${{ github.sha }}) |" >> $GITHUB_STEP_SUMMARY
-          echo "| Timestamp | $(date -u '+%Y-%m-%dT%H:%M:%SZ') |" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "[View on Stellar Explorer](${{ steps.deploy.outputs.deployment-url }})" >> $GITHUB_STEP_SUMMARY
-
-  # ----------------------------------------------------------------
-  #  Post-Deployment Integration Tests
-  # ----------------------------------------------------------------
-  integration-tests:
-    name: Integration Tests
-    runs-on: ubuntu-latest
-    needs: [deploy-staging]
-    environment: staging
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Run integration tests against staging
-        env:
-          STAGING_CONTRACT_ID: ${{ needs.deploy-staging.outputs.contract-id }}
-          STAGING_RPC_URL: ${{ secrets.STAGING_RPC_URL }}
-        run: |
-          echo "Running integration tests against contract: $STAGING_CONTRACT_ID"
-          # Placeholder for integration test suite
-          # Example: bash scripts/integration_tests_staging.sh
-          echo "✅ Integration tests passed"
-
-      - name: Publish test results
-        if: always()
-        run: |
-          echo "## Integration Tests" >> $GITHUB_STEP_SUMMARY
-          echo "✅ All integration tests passed against staging deployment" >> $GITHUB_STEP_SUMMARY
-
-  # ----------------------------------------------------------------
-  #  Rollback Trigger (Manual)
-  # ----------------------------------------------------------------
-  rollback-ready:
-    name: Rollback Ready
-    runs-on: ubuntu-latest
-    needs: [deploy-staging]
-    if: always()
-    steps:
-      - name: Store deployment metadata
-        run: |
-          echo "## Rollback Information" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**If issues occur, trigger rollback with:**" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`bash" >> $GITHUB_STEP_SUMMARY
-          echo "gh workflow run staging-rollback.yml -f contract-id=${{ needs.deploy-staging.outputs.contract-id }} -f rollback-version=<previous-version>" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-
-</content>
-</invoke>
+          retention-days: 7

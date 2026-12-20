@@ -5,15 +5,17 @@
 /// - Synthetic monitoring and testing
 /// - Performance tracking and regression detection
 
+pub mod budget_tracking;
 pub mod config;
+pub mod ddos_protection;
 pub mod handlers;
 pub mod middleware;
 pub mod models;
 pub mod rate_limit;
+pub mod sharding;
 
 #[cfg(test)]
 pub mod tests;
-pub mod ddos_protection;
 pub mod synthetic_monitoring;
 pub mod synthetic_tests;
 pub mod synthetic_monitoring_api;
