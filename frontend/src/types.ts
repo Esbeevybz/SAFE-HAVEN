@@ -44,7 +44,39 @@ export interface WalletInfo {
 }
 
 /** Tab pages */
-export type PageTab = 'dashboard' | 'deposit' | 'withdraw' | 'yield' | 'settings' | 'admin'
+export type PageTab = 'dashboard' | 'deposit' | 'withdraw' | 'yield' | 'settings' | 'admin' | 'logs'
+export type PageTab = 'dashboard' | 'deposit' | 'withdraw' | 'yield' | 'settings' | 'admin' | 'analytics'
+export type PageTab = 'dashboard' | 'deposit' | 'withdraw' | 'yield' | 'settings' | 'admin' | 'proposals'
+
+/** Proposal status */
+export type ProposalStatus = 'review' | 'voting' | 'approved' | 'executed' | 'vetoed'
+
+/** Governance proposal */
+export interface Proposal {
+  id: number
+  title: string
+  description: string
+  proposer: string                      // Stellar address
+  status: ProposalStatus
+  approvalVotes: number
+  rejectionVotes: number
+  vetoVotes: number
+  diffUrl: string                       // Link to code diff
+  auditUrl: string                      // Link to audit/review
+  reviewUrl: string                     // Link to reviewer's comments (optional)
+  createdAt: number                     // Unix timestamp (seconds)
+  approvedAt?: number                   // Unix timestamp when approved (optional)
+  userVote?: boolean                    // true = approved, false = rejected (optional, undefined = not voted)
+}
+
+/** User vote on a proposal */
+export interface Vote {
+  proposalId: number
+  voter: string                         // Stellar address
+  approve: boolean                      // true = approve, false = reject
+  comment?: string                      // Optional comment
+  timestamp: number                     // Unix timestamp (seconds)
+}
 
 export type RecoveryContactType = 'email' | 'wallet'
 
@@ -80,3 +112,33 @@ export type SigningResult =
   | { signed: true; xdr: string }           // Successfully signed
   | { signed: false; rejected: true }       // User rejected the signing request
   | { signed: false; rejected: false; error: string } // Signing failed with error
+
+/**
+ * Mirrors the Rust SustainabilityMetrics struct.
+ *
+ * Returned by `get_sustainability_metrics(deposit_id)` for a single deposit.
+ * All carbon values are expressed in grams of CO2 equivalent (g CO2e).
+ */
+export interface SustainabilityMetrics {
+  depositId: number
+  depositor: string                  // Stellar address
+  carbonFootprint: bigint            // grams CO2e
+  renewableEnergyPercent: number     // 0–100
+  carbonOffsetGrams: bigint          // grams CO2e
+  timestamp: number                  // Unix timestamp (seconds)
+}
+
+/**
+ * Mirrors the Rust SustainabilityReport struct.
+ *
+ * Returned by `generate_sustainability_report(depositor)` for a depositor.
+ * All carbon values are expressed in grams of CO2 equivalent (g CO2e).
+ */
+export interface SustainabilityReport {
+  depositor: string                        // Stellar address
+  totalCarbonFootprint: bigint             // grams CO2e
+  averageRenewableEnergyPercent: number    // 0–100
+  totalCarbonOffset: bigint                // grams CO2e
+  activeDepositCount: number
+  reportTimestamp: number                  // live ledger timestamp (seconds)
+}

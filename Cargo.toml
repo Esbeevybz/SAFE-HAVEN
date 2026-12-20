@@ -1,11 +1,19 @@
 [workspace]
 members = [
     "contracts/safe-haven",
+    "services/shared",
+    "services/discovery",
+    "services/api-gateway",
+    "services/consensus",
+    "services",
+    "services/metrics-service",
 ]
 resolver = "2"
 
 [workspace.dependencies]
 soroban-sdk = { version = "22.0.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [profile.release]
 opt-level = "z"
@@ -21,7 +29,50 @@ lto = true
 inherits = "release"
 debug-assertions = true
 
+[profile.bench]
+inherits = "release"
+debug = true
+
+[profile.test]
+# Keep unit tests fast (issue #980: tests must run in under 30 seconds).
+opt-level = 0
+debug = true
+incremental = true
+
 [workspace.metadata]
 homepage = "https://github.com/kenedybok3/SAFE-HAVEN"
 repository = "https://github.com/kenedybok3/SAFE-HAVEN"
 license = "MIT"
+
+[workspace.metadata.multi-tenancy]
+# Issue #1170: Multi-tenancy architecture configuration.
+# Tenant identity is carried as a `tenant_id` JWT claim and propagated
+# through service calls; data isolation uses a shared schema with a
+# mandatory `tenant_id` column enforced at the database layer.
+tenant_claim = "tenant_id"
+isolation_model = "shared-schema"
+quota_enforcement = ["api", "db"]
+audit_log_segregation = true
+billing_entity_per_tenant = true
+
+[workspace.metadata.service-registry]
+# Issue #1171: Service registry and discovery with health checks.
+# Services register on startup with a health endpoint and metadata
+# (version, capabilities). DNS SRV records are the primary discovery
+# mechanism, with the registry backend as fallback.
+registry_backend = "consul"
+discovery_primary = "dns-srv"
+discovery_fallback = "registry"
+health_check_formats = ["http", "tcp", "grpc"]
+health_check_interval_secs = 10
+health_check_timeout_secs = 3
+health_check_failure_threshold = 3
+health_check_success_threshold = 2
+auto_deregister_unhealthy = true
+metadata_fields = ["version", "capabilities"]
+[workspace.metadata.consistency]
+# Issue #1169: Eventual consistency SLA targets (P99 propagation time).
+read_your_write_max_ms = 500
+propagation_p99_ms = 2000
+stale_data_threshold_ms = 5000
+conflict_resolution = "version-vector-lww"

@@ -10,12 +10,16 @@
 // wrapping at runtime in the deterministic Soroban WASM environment.
 #![deny(clippy::arithmetic_side_effects)]
 
+mod allowlist;
 mod constants;
 mod contract;
 mod errors;
 mod events;
-mod nft;
-mod pq;
+mod mev_detection;
+mod mev_integration;
+mod mev_recovery_precision;
+mod merkle;
+mod merkle_utils;
 mod storage;
 mod types;
 
@@ -35,18 +39,38 @@ pub use types::{
     CircuitBreakerActivation, DepositSubscription, DepositType, MultiTokenVaultEntry, Page,
     SubscriptionExecution, SubscriptionStats, TaxLossHarvest, TokenDeposit, STORAGE_VERSION,
     MAX_EMERGENCY_WITHDRAWAL_PER_LEDGER, MAX_TOKENS_PER_DEPOSIT, BatchWithdrawalResult,
-    WithdrawalResult,
+    WithdrawalResult, StakerInfo,
 };
 pub use pq::{ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SIGNATURE_BYTES};
 
 pub use contract::SafeHaven;
 pub use contract::SafeHavenClient;
 
+// Merkle Allowlist exports
+pub use merkle::{
+    build_tree, generate_proof, hash_leaf, keccak256, verify_proof, AllowlistConfig,
+    AllowlistCreated, AllowlistRootUpdated, Hash256, MerkleLeaf, MerkleProof, ProofVerified,
+};
+
+pub use allowlist::{
+    create_allowlist, deactivate_allowlist, get_allowlist_by_type, get_allowlist_config,
+    get_allowlist_counter, initialize_allowlist_governance, is_address_verified,
+    update_allowlist_root, update_governance_admin, verify_access, AllowlistType,
+};
+
 // Prediction Market exports
 pub use prediction_market_types::{
-    PredictionMarket, MarketOutcome, Bet, MarketStatus, MarketConfig,
+    PredictionMarket, MarketOutcome, MarketWithOutcomes, Bet, MarketStatus, MarketConfig,
 };
 pub use prediction_market_errors::PredictionMarketError;
 
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod merkle_tests;
+
+#[cfg(test)]
+mod smart_wallet_tests;
+mod test_deposit_id_counter;
+mod prediction_market_test;

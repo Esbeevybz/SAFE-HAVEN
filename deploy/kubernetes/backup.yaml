@@ -1,0 +1,122 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: safe-haven-contract-backup
+  namespace: safe-haven
+spec:
+  schedule: "15 2 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 7
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 3600
+      ttlSecondsAfterFinished: 604800
+      template:
+        spec:
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup
+              image: ghcr.io/omotolani27-byte/safe-haven-backup:1.0.0
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: CONTRACT_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: safe-haven-backup
+                      key: contract-id
+                - name: STELLAR_SOURCE
+                  valueFrom:
+                    secretKeyRef:
+                      name: safe-haven-backup
+                      key: stellar-source
+                - name: NETWORK
+                  valueFrom:
+                    configMapKeyRef:
+                      name: safe-haven-backup
+                      key: network
+                - name: RPC_URL
+                  valueFrom:
+                    configMapKeyRef:
+                      name: safe-haven-backup
+                      key: rpc-url
+                - name: BACKUP_STORAGE
+                  value: s3
+                - name: BACKUP_DIR
+                  value: /backups
+                - name: HOME
+                  value: /tmp
+                - name: S3_BUCKET
+                  valueFrom:
+                    configMapKeyRef:
+                      name: safe-haven-backup
+                      key: s3-bucket
+                - name: S3_PREFIX
+                  valueFrom:
+                    configMapKeyRef:
+                      name: safe-haven-backup
+                      key: s3-prefix
+                - name: S3_SSE
+                  value: AES256
+                - name: AWS_DEFAULT_REGION
+                  valueFrom:
+                    configMapKeyRef:
+                      name: safe-haven-backup
+                      key: aws-region
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: safe-haven-backup
+                      key: aws-access-key-id
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: safe-haven-backup
+                      key: aws-secret-access-key
+              volumeMounts:
+                - name: backup-work
+                  mountPath: /backups
+                - name: temp
+                  mountPath: /tmp
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+          volumes:
+            - name: backup-work
+              emptyDir:
+                sizeLimit: 1Gi
+            - name: temp
+              emptyDir:
+                sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: safe-haven-backup
+  namespace: safe-haven
+data:
+  network: testnet
+  rpc-url: https://soroban-testnet.stellar.org
+  s3-bucket: replace-with-backup-bucket
+  s3-prefix: safe-haven/contracts/
+  aws-region: us-east-1

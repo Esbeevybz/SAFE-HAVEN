@@ -51,6 +51,14 @@ pub fn deposit_by_ledger(
         .publish(topics, (amount, unlock_ledger, deposit_id));
 }
 
+/// Emitted when a depositor reaches a sustainability milestone
+/// (carbon_neutral, high_renewable, carbon_negative, or large_offset).
+/// Emitted at most once per depositor per milestone (tracked via bitmap).
+pub fn sustainability_milestone(env: &Env, depositor: &Address, milestone: &str) {
+    let topics = (Symbol::new(env, "sustainability_milestone"), depositor.clone());
+    env.events().publish(topics, Symbol::new(env, milestone));
+}
+
 /// Emitted when a multi-token deposit is created (issue #330).
 /// `token_count` is the number of distinct tokens in the vault.
 pub fn multi_deposit(
@@ -235,6 +243,16 @@ pub fn withdraw_to(
     env.events().publish(topics, (recipient.clone(), amount));
 }
 
+
+pub fn mev_commit_submitted(env: &Env, depositor: &Address, deposit_id: u32) {
+    let topics = (Symbol::new(env, "mev_commit"), depositor.clone());
+    env.events().publish(topics, deposit_id);
+}
+
+pub fn mev_reveal_completed(env: &Env, depositor: &Address, deposit_id: u32) {
+    let topics = (Symbol::new(env, "mev_reveal"), depositor.clone());
+    env.events().publish(topics, deposit_id);
+}
 /// Emitted when the withdrawal whitelist is set for a deposit (issue #331).
 pub fn whitelist_set(
     env: &Env,
@@ -259,6 +277,46 @@ pub fn interest_accrued(
         .publish(topics, (deposit_id, old_amount, new_amount));
 }
 
+
+/// Emitted when a session key is created.
+pub fn session_key_created(
+    env: &Env,
+    delegator: &Address,
+    delegate: &Address,
+    key_id: u32,
+    max_amount: i128,
+    expires_at: u64,
+) {
+    let topics = (Symbol::new(env, "sk_created"), delegator.clone(), delegate.clone());
+    env.events()
+        .publish(topics, (key_id, max_amount, expires_at));
+}
+
+/// Emitted when a session key is revoked.
+pub fn session_key_revoked(
+    env: &Env,
+    delegator: &Address,
+    key_id: u32,
+) {
+    let topics = (Symbol::new(env, "sk_revoked"), delegator.clone());
+    env.events()
+        .publish(topics, key_id);
+}
+
+/// Emitted when a deposit is made using a session key.
+pub fn deposit_with_session_key(
+    env: &Env,
+    depositor: &Address,
+    delegate: &Address,
+    token: &Address,
+    amount: i128,
+    session_key_id: u32,
+    deposit_id: u32,
+) {
+    let topics = (Symbol::new(env, "dep_sk"), delegate.clone(), token.clone());
+    env.events()
+        .publish(topics, (depositor.clone(), amount, session_key_id, deposit_id));
+}
 /// Emitted when a deposit NFT evolves to a new stage.
 pub fn nft_evolved(
     env: &Env,
@@ -287,4 +345,26 @@ pub fn batch_withdraw(
         topics,
         (successful_count, failed_count, total_amount),
     );
+}
+
+/// Emitted when a staker registers or updates their stake.
+pub fn staker_registered(env: &Env, staker: &Address, amount: i128) {
+    let topics = (Symbol::new(env, "StakerRegistered"), staker.clone());
+    env.events()
+        .publish(topics, (amount, env.ledger().timestamp()));
+}
+
+/// Emitted when a staker successfully claims rewards.
+pub fn rewards_claimed(env: &Env, staker: &Address, amount: i128) {
+    let topics = (Symbol::new(env, "RewardsClaimed"), staker.clone());
+    env.events()
+        .publish(topics, (amount, env.ledger().timestamp()));
+}
+
+/// Emitted when a depositor achieves a sustainability milestone
+/// (carbon_neutral, high_renewable, carbon_negative, or large_offset).
+/// The milestone type is emitted as a Symbol in the event data.
+pub fn sustainability_milestone(env: &Env, depositor: &Address, milestone_type: &str) {
+    let topics = (Symbol::new(env, "sustainability"), depositor.clone());
+    env.events().publish(topics, Symbol::new(env, milestone_type));
 }

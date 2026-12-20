@@ -2,19 +2,27 @@ import { useState } from 'react'
 import { WalletProvider, useWallet } from './context/WalletContext'
 import { NetworkProvider } from './context/NetworkContext'
 import { SecurityProvider } from './context/SecurityContext'
+import { ContractLogsProvider } from './context/ContractLogsContext'
+import { OnboardingProvider } from './context/OnboardingContext'
 import { useContractInfo } from './hooks/useContractInfo'
 import { useVersionCheck } from './hooks/useVersionCheck'
 import { Header } from './components/Header'
 import { TabNav } from './components/TabNav'
 import { WalletInfoModal } from './components/WalletInfoModal'
 import { VersionWarningBanner } from './components/VersionWarningBanner'
+import { PausedNotice } from './components/PausedNotice'
+import { OnboardingWizard } from './components/OnboardingWizard'
 import { Dashboard } from './pages/Dashboard'
 import { DepositPage } from './pages/DepositPage'
 import { WithdrawPage } from './pages/WithdrawPage'
 import { YieldDashboard } from './pages/YieldDashboard'
 import { SettingsPage } from './pages/SettingsPage'
 import { AdminPage } from './pages/AdminPage'
+import { ContractLogsPage } from './pages/ContractLogsPage'
+import { PausedNotice } from './components/PausedNotice'
+import { ProposalVotingPage } from './pages/ProposalVotingPage'
 import { ContractExplorer } from './pages/ContractExplorer'
+import { AnalyticsDashboard } from './pages/AnalyticsDashboard'
 import type { PageTab } from './types'
 
 // Re-export ContractInfo shape so pages can import it from App
@@ -60,6 +68,9 @@ function AppInner() {
               {activeTab === 'yield'     && 'Yield Dashboard'}
               {activeTab === 'settings'  && 'Settings'}
               {activeTab === 'admin'     && 'Admin Panel'}
+              {activeTab === 'logs'      && 'Transaction History'}
+              {activeTab === 'analytics' && 'Business Analytics'}
+              {activeTab === 'proposals' && 'Governance'}
               {activeTab === 'logs'      && 'Contract Operations Log'}
             </h1>
             <p className="text-xs md:text-sm text-slate-400 mt-0.5">
@@ -69,6 +80,9 @@ function AppInner() {
               {activeTab === 'yield'     && 'Track your compound interest earnings'}
               {activeTab === 'settings'  && 'Manage recovery contacts and account protection'}
               {activeTab === 'admin'     && 'Contract administration controls'}
+              {activeTab === 'logs'      && 'Review your contract transactions and their status'}
+              {activeTab === 'analytics' && 'Business metrics and aggregate behavior forecasts'}
+              {activeTab === 'proposals' && 'Review and vote on governance proposals'}
               {activeTab === 'logs'      && 'Track all contract operations and transactions'}
             </p>
           </div>
@@ -96,6 +110,13 @@ function AppInner() {
         )}
         {activeTab === 'admin' && (
           <AdminPage contractInfo={contractInfo} onContractInfoRefresh={contractInfo.refresh} />
+        )}
+        {activeTab === 'logs' && (
+          <ContractLogsPage />
+        {activeTab === 'analytics' && (
+          <AnalyticsDashboard />
+        {activeTab === 'proposals' && (
+          <ProposalVotingPage contractInfo={contractInfo} />
         )}
       </main>
 
@@ -162,7 +183,13 @@ export default function App() {
     <SecurityProvider>
       <NetworkProvider>
         <WalletProvider>
-          <AppInner />
+          <ContractLogsProvider>
+            <AppInner />
+          </ContractLogsProvider>
+          <OnboardingProvider>
+            <AppInner />
+            <OnboardingWizard />
+          </OnboardingProvider>
         </WalletProvider>
       </NetworkProvider>
     </SecurityProvider>

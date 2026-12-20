@@ -33,7 +33,7 @@ function loadLogsFromStorage(): ContractLogEntry[] {
 function saveLogsToStorage(logs: ContractLogEntry[]): void {
   try {
     // Keep only the most recent logs if we exceed the limit
-    const logsToSave = logs.slice(-MAX_STORED_LOGS)
+    const logsToSave = logs.slice(0, MAX_STORED_LOGS)
     localStorage.setItem(LOGS_STORAGE_KEY, JSON.stringify(logsToSave))
   } catch {
     console.error('Failed to save logs to localStorage')
@@ -55,7 +55,7 @@ export function ContractLogsProvider({ children }: { children: React.ReactNode }
       id,
       timestamp: new Date().toISOString(),
     }
-    setLogs(prevLogs => [newLog, ...prevLogs])
+    setLogs(prevLogs => [newLog, ...prevLogs].slice(0, MAX_STORED_LOGS))
     return id
   }, [])
 

@@ -1,0 +1,47 @@
+[package]
+name = "safe-haven-backend"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/kenedybok3/SAFE-HAVEN"
+
+[dependencies]
+axum = { version = "0.7", features = ["macros"] }
+tokio = { version = "1", features = ["full"] }
+tower = "0.4"
+tower-http = { version = "0.5", features = ["cors", "trace"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+redis = { version = "0.25", features = ["aio", "tokio-comp"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+thiserror = "1"
+anyhow = "1"
+futures = "0.3"
+async-trait = "0.1"
+argon2 = "0.5"
+rand = "0.8"
+zeroize = "1"
+
+[dev-dependencies]
+tokio-test = "0.4"
+mockall = "0.12"
+proptest = "1"
+serde_json = "1"
+csv = "1.3"
+rstest = "0.18"
+
+[lib]
+name = "safe_haven_backend"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[profile.dev]
+opt-level = 0
+debug = true
