@@ -1,5 +1,8 @@
 use soroban_sdk::contracterror;
 
+/// Type alias for VaultError used throughout the codebase
+pub type SafeHavenError = VaultError;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -56,27 +59,7 @@ pub enum VaultError {
     /// Potential sybil attack detected
     PotentialSybilAttack = 32,
     /// Sponsorship configuration error
-    InvalidSponsorshipConfig = 26,
-    /// Stake amount must be positive.
-    InvalidStakeAmount = 27,
-    /// Staker is not registered.
-    StakerNotFound = 28,
-    /// No staker rewards are available to claim.
-    NoRewardsToClaim = 29,
-    /// Withdrawal exceeds the staker's registered stake.
-    InsufficientStakeAmount = 30,
-    /// Stake or reward accounting arithmetic overflowed.
-    ArithmeticOverflow = 31,
     InvalidSponsorshipConfig = 33,
-    /// Batch size exceeds MAX_BATCH_SIZE
-    BatchSizeExceeded = 27,
-    /// Carbon footprint multiplication exceeded the supported integer range.
-    CarbonFootprintOverflow = 28,
-    BatchSizeExceeded = 34,
-    /// Renewable energy percentage must be 0-100
-    InvalidRenewableEnergyPercent = 35,
-    /// Recipient address is invalid (zero address)
-    InvalidRecipient = 36,
     /// Carbon footprint arithmetic would overflow i128 (issue #77).
     /// Returned by the checked carbon calculation helpers.
     CarbonOverflow = 37,
@@ -84,5 +67,19 @@ pub enum VaultError {
     /// A deposit may have only one active commit; reveal it before committing again.
     CommitAlreadyExists = 38,
     /// Contract has not been initialized yet (issue #16).
-    NotInitialized = 38,
+    NotInitialized = 39,
+    
+    // ============================================================
+    //  Merkle Allowlist Errors
+    // ============================================================
+    /// Allowlist not found
+    AllowlistNotFound = 40,
+    /// Allowlist is not active
+    AllowlistInactive = 41,
+    /// Merkle proof verification failed
+    ProofVerificationFailed = 42,
+    /// Proof address does not match the caller's address
+    ProofMismatch = 43,
+    /// Not authorized to perform governance operations
+    NotAdmin = 44,
 }

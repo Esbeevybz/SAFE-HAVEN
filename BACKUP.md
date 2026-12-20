@@ -1,6 +1,6 @@
 # Contract Backups
 
-`scripts/backup_contract.sh` creates a daily JSON snapshot of the deployed SAFE-HAVEN contract and stores it in IPFS or an S3-compatible cloud bucket.
+`scripts/backup_contract.sh` creates a JSON snapshot of the deployed SAFE-HAVEN contract, calculates a SHA-256 checksum, and stores both in IPFS or an S3-compatible cloud bucket. The production Kubernetes schedule and restore-drill procedure are in [Kubernetes Operations](deploy/kubernetes/README.md).
 
 The export contains the current logical state available through the contract's public read-only methods: configuration, active depositors, and both timestamp-based and ledger-based deposits. Soroban does not provide contract code with arbitrary storage iteration, so expired or removed records that are no longer returned by those methods are not included. Keep the contract ID, network, export timestamp, schema version, and storage version with every snapshot to support recovery decisions.
 
@@ -21,7 +21,7 @@ For IPFS, run an IPFS API endpoint and optionally set `IPFS_API_URL` (default `h
 BACKUP_STORAGE=ipfs bash scripts/backup_contract.sh
 ```
 
-For S3 or an S3-compatible service, configure the AWS CLI credentials and set `S3_BUCKET`; `S3_PREFIX` is optional:
+For S3 or an S3-compatible service, configure the AWS CLI credentials and set `S3_BUCKET`; `S3_PREFIX` is optional. S3 uploads use SSE-S3 (`AES256`) by default. For customer-managed encryption keys, set `S3_SSE=aws:kms` and `S3_KMS_KEY_ID`:
 
 ```bash
 BACKUP_STORAGE=s3 S3_BUCKET=my-safe-haven-backups bash scripts/backup_contract.sh
@@ -49,6 +49,8 @@ Snapshots are retained in tiers to satisfy compliance requirements while keeping
 
 Snapshots older than the monthly tier (12 months) may be pruned. Never prune a snapshot that is the only copy of a tier boundary until its replacement has been verified. For S3, use a lifecycle rule or a small pruning script that keeps the newest object per tier and deletes the rest; for IPFS, unpin objects that fall outside the policy.
 
+The Kubernetes S3 job uploads into `daily/`, `weekly/`, and `monthly/` prefixes and writes a matching `.sha256` file. Apply [the lifecycle policy](deploy/kubernetes/s3-lifecycle.json) to the bucket to expire those tiers after 30, 84, and 365 days respectively.
+
 ## Monitoring and Alerts
 
 A backup that silently fails is worse than no backup. The daily job must be monitored so that a failed or missing run triggers an alert:
@@ -70,8 +72,8 @@ Restoration must complete in under 1 hour. Follow these steps when the contract 
 1. **Identify the target snapshot.** Pick the most recent verified snapshot that predates the incident. Record its CID or S3 key, export timestamp, schema version, and storage version.
 2. **Retrieve the snapshot.** Download from IPFS (`ipfs get <CID>`) or S3 (`aws s3 cp s3://<bucket>/<key> ./snapshot.json`).
 3. **Validate.** Confirm the JSON parses (`jq . snapshot.json`) and that the contract ID and network match the deployment being restored.
-4. **Reconstruct state.** Re-apply the snapshot's configuration, depositors, and deposits to the target contract using the admin/restore entry points, in the order: configuration, depositors, timestamp deposits, ledger deposits. Verify counts against the snapshot after each phase.
-5. **Verify.** Run the contract's read-only queries and compare totals and depositor lists against the snapshot. Confirm the restored contract responds correctly to a sample deposit/withdraw.
+4. **Recover.** SAFE-HAVEN contracts have no arbitrary state-import or in-place restore entry point. Do not attempt to replay a snapshot into a replacement contract or treat the snapshot as authority to move funds. Keep the affected contract paused when safe, deploy and initialize a reviewed replacement if required, and let depositors migrate using the documented user-signed contract flows. Use the snapshot only to reconcile known state and identify affected records.
+5. **Verify.** Compare the snapshot with the source contract's public read-only queries and ledger history. On a replacement, verify initialization and configuration, then validate user-initiated migration transactions; do not perform a synthetic production deposit or withdrawal.
 6. **Record.** Log the snapshot used, restore start/end times, and verification results in the incident record.
 
 ## Monthly Restoration Test
