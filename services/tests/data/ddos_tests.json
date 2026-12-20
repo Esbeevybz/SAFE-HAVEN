@@ -1,0 +1,80 @@
+[
+  {
+    "id": "ddos-01",
+    "description": "Normal traffic pattern",
+    "parameters": {
+      "pattern": "normal",
+      "requests_per_sec": 50,
+      "duration_sec": 60,
+      "threshold": 100
+    },
+    "expected_behavior": "Should not trigger DDoS detection"
+  },
+  {
+    "id": "ddos-02",
+    "description": "Spike traffic pattern",
+    "parameters": {
+      "pattern": "spike",
+      "requests_per_sec": 500,
+      "duration_sec": 5,
+      "threshold": 100
+    },
+    "expected_behavior": "Should detect and alert on spike"
+  },
+  {
+    "id": "ddos-03",
+    "description": "Distributed attack from multiple IPs",
+    "parameters": {
+      "pattern": "distributed",
+      "unique_source_ips": 5000,
+      "requests_per_ip": 2,
+      "threshold": 100
+    },
+    "expected_behavior": "Should identify distributed attack pattern"
+  },
+  {
+    "id": "ddos-04",
+    "description": "Single IP flooding",
+    "parameters": {
+      "pattern": "single_ip_flood",
+      "requests_per_sec": 10000,
+      "duration_sec": 10,
+      "threshold": 100
+    },
+    "expected_behavior": "Should detect and block source IP"
+  },
+  {
+    "id": "ddos-05",
+    "description": "Whitelist bypass attempt",
+    "parameters": {
+      "source_ip": "192.168.1.1",
+      "whitelisted": true,
+      "requests": 100000,
+      "window_ms": 60000
+    },
+    "expected_behavior": "Whitelisted IP should bypass limits"
+  },
+  {
+    "id": "ddos-06",
+    "description": "Blacklist immediate rejection",
+    "parameters": {
+      "source_ip": "203.0.113.0",
+      "blacklisted": true,
+      "requests": 1,
+      "window_ms": 60000
+    },
+    "expected_behavior": "Should reject blacklisted IP immediately",
+    "is_edge_case": true
+  },
+  {
+    "id": "ddos-07",
+    "description": "At exact DDoS threshold",
+    "parameters": {
+      "requests_per_sec": 100,
+      "threshold": 100,
+      "duration_sec": 1
+    },
+    "expected_behavior": "Should trigger at exact threshold",
+    "is_edge_case": true
+  }
+]
