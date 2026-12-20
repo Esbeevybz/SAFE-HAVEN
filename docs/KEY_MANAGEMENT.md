@@ -24,6 +24,12 @@ requires every lifecycle change to be recorded by `KeyAuditSink`.
   at least daily. Rotation defaults to 90 days; configure shorter intervals
   where policy requires. Protect scheduler access, monitor failures, and alert
   on missed rotations.
+- The scheduler is an orchestration primitive, not a configured production
+  job: the backend executable does not start it because this repository does
+  not include an HSM/KMS adapter, durable key repository, or audit sink. Start
+  it only after those dependencies are installed and health-checked. Run one
+  scheduler per key domain or provide distributed locking in the repository
+  adapter; the manager's in-process lock does not coordinate multiple regions.
 - Restrict key creation, rotation, and compromise-reporting to authenticated,
   authorized operators. This module is not exposed as an unauthenticated API.
 - Back up HSM metadata and ensure key recovery, revocation, and incident
