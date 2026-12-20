@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import toast from 'react-hot-toast'
 import { useWallet } from '../context/WalletContext'
+import { useOnboarding } from '../context/OnboardingContext'
 import {
   cancelRecovery,
   getRecoveryState,
@@ -17,6 +18,7 @@ const emptyState: RecoveryState = { contacts: [], request: null }
 
 export function SettingsPage() {
   const { wallet } = useWallet()
+  const { restartOnboarding } = useOnboarding()
   const [state, setState] = useState(emptyState)
   const [contactType, setContactType] = useState<RecoveryContactType>('email')
   const [contactValue, setContactValue] = useState('')
@@ -89,6 +91,45 @@ export function SettingsPage() {
 
   return (
     <div className="space-y-6 max-w-3xl">
+      <section className="card p-6 border-stellar-700/50">
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <p className="label">Getting started</p>
+            <h2 className="text-xl font-semibold">Onboarding & Help</h2>
+            <p className="text-sm text-slate-400 mt-1">Review the onboarding guide or access helpful resources.</p>
+          </div>
+        </div>
+        <div className="mt-5 space-y-3">
+          <button
+            onClick={() => {
+              restartOnboarding()
+              toast.success('Onboarding restarted')
+            }}
+            className="btn-secondary w-full"
+          >
+            Restart Onboarding Guide
+          </button>
+          <div className="grid grid-cols-2 gap-2">
+            <a
+              href="https://github.com/shortheartone/SAFE-HAVEN/blob/main/docs/USER_ONBOARDING.md"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="p-3 rounded-lg bg-slate-800/50 border border-slate-700/50 hover:border-stellar-500/50 transition-colors text-center text-sm text-stellar-400 hover:text-stellar-300"
+            >
+              User Guide →
+            </a>
+            <a
+              href="https://github.com/shortheartone/SAFE-HAVEN"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="p-3 rounded-lg bg-slate-800/50 border border-slate-700/50 hover:border-stellar-500/50 transition-colors text-center text-sm text-stellar-400 hover:text-stellar-300"
+            >
+              GitHub →
+            </a>
+          </div>
+        </div>
+      </section>
+
       <section className="card p-6 border-stellar-700/50">
         <div className="flex items-start justify-between gap-4">
           <div>
