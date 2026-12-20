@@ -3,6 +3,7 @@ members = [
     "contracts/safe-haven",
     "services/shared",
     "services/discovery",
+    "services/api-gateway",
     "services/consensus",
     "services",
 ]
@@ -41,3 +42,10 @@ incremental = true
 homepage = "https://github.com/kenedybok3/SAFE-HAVEN"
 repository = "https://github.com/kenedybok3/SAFE-HAVEN"
 license = "MIT"
+
+[workspace.metadata.consistency]
+# Issue #1169: Eventual consistency SLA targets (P99 propagation time).
+read_your_write_max_ms = 500
+propagation_p99_ms = 2000
+stale_data_threshold_ms = 5000
+conflict_resolution = "version-vector-lww"
