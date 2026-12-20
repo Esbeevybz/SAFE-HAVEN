@@ -1,0 +1,34 @@
+{
+  "Rules": [
+    {
+      "ID": "safe-haven-daily-retention",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "safe-haven/contracts/daily/"
+      },
+      "Expiration": {
+        "Days": 30
+      }
+    },
+    {
+      "ID": "safe-haven-weekly-retention",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "safe-haven/contracts/weekly/"
+      },
+      "Expiration": {
+        "Days": 84
+      }
+    },
+    {
+      "ID": "safe-haven-monthly-retention",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "safe-haven/contracts/monthly/"
+      },
+      "Expiration": {
+        "Days": 365
+      }
+    }
+  ]
+}

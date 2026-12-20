@@ -4,7 +4,6 @@ version = "1.0.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/kenedybok3/SAFE-HAVEN"
-lib.name = "safe_haven_backend"
 
 [dependencies]
 axum = { version = "0.7", features = ["macros"] }
@@ -35,6 +34,7 @@ csv = "1.3"
 rstest = "0.18"
 
 [lib]
+name = "safe_haven_backend"
 path = "src/lib.rs"
 
 [profile.release]

@@ -99,6 +99,13 @@ The contract exposes a comprehensive public API. Developers should start with th
 2. Copy an example from [`docs/API_EXAMPLES.md`](./docs/API_EXAMPLES.md)
 3. Reference full details in [`docs/API_COMPREHENSIVE.md`](./docs/API_COMPREHENSIVE.md) as needed
 
+### Tutorials, articles, diagrams, and costs
+
+- [Video tutorial library and recording scripts](./docs/VIDEO_TUTORIALS.md)
+- [Developer blog and technical articles](./docs/DEVELOPER_BLOG.md)
+- [Architecture diagrams](./docs/ARCHITECTURE_DIAGRAMS.md)
+- [Cost guide](./docs/COST_GUIDE.md)
+
 See [`MONITORING.md`](./MONITORING.md) for contract health checks, alert thresholds, storage/TTL monitoring, and failed-transaction observability.
 
 See [`LEGAL.md`](./LEGAL.md) for Terms of Service, Privacy Policy, disclaimers, GDPR compliance, data retention policy, and the on-chain audit trail reference.
@@ -1086,3 +1093,8 @@ MIT
 
 <!-- handsoff-issue-970 -->
 - #970: Fix N+1 query problems in report generation
+
+<!-- handsoff-issue-1173 -->
+- #1173: Implement Container Orchestration Resource Optimization
+<!-- handsoff-issue-1181 -->
+- #1181: Implement Risk-Based Access Control for Deposit Limits
